@@ -4,7 +4,12 @@
 """
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import os
+import secrets
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,6 +20,7 @@ from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 from app.core.config import AiConfig, FeishuConfig, MatcherConfig, Settings
 from app.core.timeutil import iso_utc
 from app.db import database
+from app.integrations import notifiers
 from app.integrations.notifiers import feishu
 from app.repositories import notifies, notify_retry, tweets
 from app.services import ai as ai_service
@@ -115,8 +121,15 @@ class ResetNotificationTests(NotificationFixture):
         self.assertEqual((stored["matched"], stored["notified"]), (1, 1))
         self.client.post.assert_awaited_once()
         payload = self.client.post.call_args.kwargs["json"]
-        self.assertEqual(payload["msg_type"], "text")
-        self.assertIn(ANNOUNCEMENT, payload["content"]["text"])
+        self.assertEqual(payload["msg_type"], "interactive")
+        card = payload["card"]
+        self.assertTrue(card["config"]["wide_screen_mode"])
+        self.assertEqual(card["header"]["template"], "blue")
+        md_blocks = [el["content"] for el in card["elements"] if el.get("tag") == "markdown"]
+        self.assertTrue(any(ANNOUNCEMENT in block for block in md_blocks))
+        actions = [el for el in card["elements"] if el.get("tag") == "action"]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["actions"][0]["url"], tw["url"])
         self.assertEqual(await notify_retry.latest_channel_results(tw["id"]), {"feishu": True})
 
     async def test_startup_rescan_recovers_missed_announcement_once(self):
@@ -335,6 +348,292 @@ class AiResponseTests(unittest.IsolatedAsyncioTestCase):
             user = chat.call_args.args[3]
             self.assertIn(SEMANTIC_ANNOUNCEMENT, user)
             self.assertNotIn("命中规则", user)
+
+
+class FeishuCardNotificationTests(unittest.IsolatedAsyncioTestCase):
+    def _webhook_cfg(self, *, secret: str = ""):
+        token = "hook_" + secrets.token_hex(10)
+        webhook = f"https://open.feishu.cn/open-apis/bot/v2/hook/{token}"
+        if secret:
+            return SimpleNamespace(webhook=webhook, feishu_secret=secret), token
+        return FeishuConfig(webhook=webhook), token
+
+    @staticmethod
+    def _ok_resp(payload=None):
+        resp = Mock(status_code=200)
+        resp.json.return_value = payload if payload is not None else {"code": 0}
+        return resp
+
+    @staticmethod
+    def _expected_sign(timestamp: str, secret: str) -> str:
+        digest = hmac.new(f"{timestamp}\n{secret}".encode(), digestmod=hashlib.sha256).digest()
+        return base64.b64encode(digest).decode()
+
+    async def test_single_interactive_card_schema_templates_extra_and_safe_url(self):
+        cfg, _ = self._webhook_cfg()
+        client = SimpleNamespace(post=AsyncMock(return_value=self._ok_resp()))
+        url = "https://x.com/thsottiaux/status/2026123100000000001"
+
+        ok, err = await feishu.send(
+            client,
+            cfg,
+            {
+                "title": "🚨 Codex 重置监控命中",
+                "body": "正文内容含 <at id=all>所有人</at> 标记",
+                "extra": "**🌐 译文**：\n全部额度已恢复。",
+                "url": url,
+                "kind": "hit",
+                "button_text": "查看原帖",
+            },
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        client.post.assert_awaited_once()
+        payload = client.post.call_args.kwargs["json"]
+        self.assertEqual(payload["msg_type"], "interactive")
+        self.assertNotIn("timestamp", payload)
+        self.assertNotIn("sign", payload)
+
+        card = payload["card"]
+        self.assertEqual(card["config"], {"wide_screen_mode": True, "enable_forward": True})
+        self.assertEqual(card["header"]["title"], {"tag": "plain_text", "content": "🚨 Codex 重置监控命中"})
+        self.assertEqual(card["header"]["template"], "blue")
+
+        elements = card["elements"]
+        self.assertEqual(elements[0]["tag"], "markdown")
+        self.assertIn("&lt;at id=all>", elements[0]["content"])
+        self.assertNotIn("<at id=all>", elements[0]["content"])
+        self.assertEqual(elements[1], {"tag": "hr"})
+        self.assertEqual(elements[2], {"tag": "markdown", "content": "**🌐 译文**：\n全部额度已恢复。"})
+        self.assertEqual(
+            elements[3],
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "查看原帖"},
+                        "type": "primary",
+                        "url": url,
+                    }
+                ],
+            },
+        )
+
+    def test_semantic_header_templates_and_unsafe_url_omission(self):
+        cases = [
+            ({"title": "告警", "body": "x", "kind": "alert"}, "red"),
+            ({"title": "警告", "body": "x", "kind": "warning"}, "orange"),
+            ({"title": "恢复", "body": "x", "kind": "recover"}, "green"),
+            ({"title": "测试", "body": "x", "kind": "test"}, "green"),
+            ({"title": "命中", "body": "x", "kind": "hit"}, "blue"),
+            ({"title": "⚠️ 数据源异常", "body": "x"}, "red"),
+            ({"title": "✅ 数据源恢复", "body": "x"}, "green"),
+            ({"title": "普通消息", "body": "x"}, "blue"),
+        ]
+        for msg, expected_template in cases:
+            with self.subTest(msg=msg):
+                cards = feishu.build_cards(msg)
+                self.assertEqual(len(cards), 1)
+                self.assertEqual(cards[0]["card"]["header"]["template"], expected_template)
+
+        for unsafe_url in (
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/reset",
+            "https://example.com/has space",
+            "not-a-url",
+            "",
+        ):
+            with self.subTest(unsafe_url=unsafe_url):
+                cards = feishu.build_cards({"title": "测试", "body": "正文", "url": unsafe_url})
+                actions = [el for el in cards[0]["card"]["elements"] if el.get("tag") == "action"]
+                self.assertEqual(actions, [])
+
+    async def test_hmac_sha256_signing_on_single_and_split_cards(self):
+        secret = "sec_" + secrets.token_hex(12)
+        cfg, _ = self._webhook_cfg(secret=secret)
+        client = SimpleNamespace(post=AsyncMock(return_value=self._ok_resp()))
+
+        with patch.object(feishu.time, "time", return_value=1735689600):
+            ok, err = await feishu.send(client, cfg, {"title": "测试卡片", "body": "短消息"})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        single_payload = client.post.call_args.kwargs["json"]
+        self.assertEqual(single_payload["timestamp"], "1735689600")
+        self.assertEqual(single_payload["sign"], self._expected_sign("1735689600", secret))
+
+        # 2-part split: verify fresh timestamp & valid HMAC-SHA256 signature on BOTH requests
+        client.post.reset_mock()
+        long_body = ("全球额度已重置，请重启客户端刷新可用配额。\n" * 80).strip()
+        self.assertGreater(len(long_body.encode("utf-8")), feishu.MAX_CARD_CONTENT_BYTES)
+        with patch.object(feishu.time, "time", side_effect=[1735689610, 1735689611]):
+            ok, err = await feishu.send(
+                client,
+                cfg,
+                {"title": "超长公告", "body": long_body, "url": "https://x.com/thsottiaux/status/99"},
+            )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(client.post.await_count, 2)
+        for call, expected_ts in zip(client.post.call_args_list, ("1735689610", "1735689611")):
+            sent = call.kwargs["json"]
+            self.assertEqual(sent["timestamp"], expected_ts)
+            self.assertEqual(sent["sign"], self._expected_sign(expected_ts, secret))
+
+    async def test_two_part_split_preserves_multibyte_chinese_and_action_button(self):
+        cfg, _ = self._webhook_cfg()
+        client = SimpleNamespace(post=AsyncMock(return_value=self._ok_resp()))
+        url = "https://x.com/thsottiaux/status/2026123100000000002"
+
+        # 连续多字节中文无空格无换行：验证按字符边界拆分不乱码、不丢字
+        continuous_zh = "".join(f"第{i:03d}段额度已全量恢复生效" for i in range(160))
+        self.assertGreater(len(continuous_zh.encode("utf-8")), feishu.MAX_CARD_CONTENT_BYTES)
+
+        ok, err = await feishu.send(client, cfg, {"title": "连续中文公告", "body": continuous_zh, "url": url})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(client.post.await_count, 2)
+
+        p1 = client.post.call_args_list[0].kwargs["json"]
+        p2 = client.post.call_args_list[1].kwargs["json"]
+        self.assertEqual(p1["card"]["header"]["title"]["content"], "连续中文公告（1/2）")
+        self.assertEqual(p2["card"]["header"]["title"]["content"], "连续中文公告（2/2）")
+
+        part1_text = p1["card"]["elements"][0]["content"]
+        part2_text = p2["card"]["elements"][0]["content"]
+        self.assertTrue(part1_text)
+        self.assertTrue(part2_text)
+        self.assertEqual(part1_text + part2_text, continuous_zh)
+        # 确保合法 UTF-8 往返无乱码
+        self.assertEqual(part1_text.encode("utf-8").decode("utf-8"), part1_text)
+        self.assertEqual(part2_text.encode("utf-8").decode("utf-8"), part2_text)
+        # 按钮仅在第二张卡保留
+        self.assertFalse(any(el.get("tag") == "action" for el in p1["card"]["elements"]))
+        p2_actions = [el for el in p2["card"]["elements"] if el.get("tag") == "action"]
+        self.assertEqual(len(p2_actions), 1)
+        self.assertEqual(p2_actions[0]["actions"][0]["url"], url)
+
+        # 同时具备正文与译文附加块且总长度超阈值：正文进卡 1，译文+按钮进卡 2
+        client.post.reset_mock()
+        orig = "English announcement paragraph. " * 70
+        trans = "中文译文内容段落，说明所有付费账号的额度已经重置。" * 50
+        ok, err = await feishu.send(
+            client,
+            cfg,
+            {"title": "双语公告", "body": orig, "extra": trans, "url": url},
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(client.post.await_count, 2)
+        b1 = client.post.call_args_list[0].kwargs["json"]
+        b2 = client.post.call_args_list[1].kwargs["json"]
+        self.assertEqual(b1["card"]["header"]["title"]["content"], "双语公告（1/2）")
+        self.assertEqual(b2["card"]["header"]["title"]["content"], "双语公告（2/2）")
+        self.assertEqual(b1["card"]["elements"][0]["content"], orig.strip())
+        self.assertEqual(b2["card"]["elements"][0]["content"], trans.strip())
+        self.assertEqual(
+            next(el for el in b2["card"]["elements"] if el.get("tag") == "action")["actions"][0]["url"],
+            url,
+        )
+
+    async def test_extreme_oversize_hard_cap_clips_under_28kb_json_with_signature(self):
+        secret = "sec_" + secrets.token_hex(12)
+        cfg, _ = self._webhook_cfg(secret=secret)
+        client = SimpleNamespace(post=AsyncMock(return_value=self._ok_resp()))
+        url = "https://x.com/thsottiaux/status/2026123100000000003"
+        huge_body = "超长中文重置公告正文内容，测试极限硬上限截断逻辑。\n" * 1200  # > 90 KB UTF-8
+        huge_extra = "超长中文译文附加块，确保双卡都安全收敛在飞书硬上限内。\n" * 1200
+
+        ok, err = await feishu.send(
+            client,
+            cfg,
+            {"title": "极限超长测试", "body": huge_body, "extra": huge_extra, "url": url},
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(client.post.await_count, 2)
+
+        for idx, call in enumerate(client.post.call_args_list, start=1):
+            sent = call.kwargs["json"]
+            raw_json = json.dumps(sent, ensure_ascii=False).encode("utf-8")
+            self.assertLessEqual(len(raw_json), feishu.HARD_CARD_JSON_BYTES)
+            self.assertEqual(sent["card"]["header"]["title"]["content"], f"极限超长测试（{idx}/2）")
+            md = sent["card"]["elements"][0]["content"]
+            self.assertTrue(md.endswith("…"))
+            self.assertEqual(md.encode("utf-8").decode("utf-8"), md)
+
+        p2_actions = [
+            el for el in client.post.call_args_list[1].kwargs["json"]["card"]["elements"] if el.get("tag") == "action"
+        ]
+        self.assertEqual(len(p2_actions), 1)
+        self.assertEqual(p2_actions[0]["actions"][0]["url"], url)
+
+    async def test_hit_message_keeps_full_text_for_feishu_and_clipped_body_for_other_channels(self):
+        long_tweet = ("Global Codex reset announcement with detailed rollout notes. " * 45).strip()
+        long_translation = ("全球 Codex 重置公告完整译文与详细分批推送说明。" * 45).strip()
+        msg = notifiers._hit_message(
+            {
+                "account": "thsottiaux",
+                "created_at": "2026-12-31T08:00:00Z",
+                "text": long_tweet,
+                "url": "https://x.com/thsottiaux/status/2026123100000000004",
+            },
+            {"rule": "AI 判定", "terms": ["reset"]},
+            notifiers.NOTIFY_TEXTS["zh"],
+            extra={
+                "author_name": "Tibo",
+                "ai_verdict": "hit",
+                "ai_reason": "明确宣布全局额度重置",
+                "translation": long_translation,
+            },
+        )
+        # 传统渠道 body 仍按 400 字截断保持兼容
+        self.assertIn("…（内容过长已截断）", msg["body"])
+        # 飞书卡片保留完整全文与译文，并自动拆分为两张卡
+        cards = feishu.build_cards(msg)
+        self.assertEqual(len(cards), 2)
+        self.assertIn(long_tweet, cards[0]["card"]["elements"][0]["content"])
+        self.assertIn(long_translation, cards[1]["card"]["elements"][0]["content"])
+
+    async def test_split_error_handling_aborts_on_part1_and_hides_credentials_on_part2(self):
+        secret = "sec_" + secrets.token_hex(10)
+        cfg, hook_token = self._webhook_cfg(secret=secret)
+        long_body = ("飞书双卡错误处理测试正文内容。\n" * 120).strip()
+        msg = {"title": "错误回退测试", "body": long_body, "url": "https://x.com/thsottiaux/status/5"}
+
+        # Part 1 返回非零 code：立即中止，绝不发 Part 2
+        fail_p1 = self._ok_resp({"code": 19021, "msg": "sign match fail"})
+        client_p1 = SimpleNamespace(post=AsyncMock(return_value=fail_p1))
+        ok, err = await feishu.send(client_p1, cfg, msg)
+        self.assertFalse(ok)
+        self.assertIsNotNone(err)
+        self.assertIn("part 1/2 failed", err)
+        self.assertNotIn(hook_token, err)
+        self.assertNotIn(secret, err)
+        self.assertEqual(client_p1.post.await_count, 1)
+
+        # Part 1 成功、Part 2 返回非零 StatusCode：清晰报错且不泄露 webhook 凭证
+        ok_p1 = self._ok_resp({"code": 0})
+        fail_p2 = self._ok_resp({"StatusCode": 11232, "StatusMessage": "rate limited"})
+        client_p2 = SimpleNamespace(post=AsyncMock(side_effect=[ok_p1, fail_p2]))
+        ok, err = await feishu.send(client_p2, cfg, msg)
+        self.assertFalse(ok)
+        self.assertIsNotNone(err)
+        self.assertIn("part 2/2 failed", err)
+        self.assertNotIn(hook_token, err)
+        self.assertNotIn(secret, err)
+        self.assertEqual(client_p2.post.await_count, 2)
+
+        # Part 2 HTTP 500：不调用 raise_for_status，错误文本仅包含状态码而不泄露 webhook URL
+        http_500 = Mock(status_code=500)
+        http_500.json.side_effect = ValueError("not json")
+        client_http = SimpleNamespace(post=AsyncMock(side_effect=[ok_p1, http_500]))
+        ok, err = await feishu.send(client_http, cfg, msg)
+        self.assertFalse(ok)
+        self.assertEqual(err, "part 2/2 failed: HTTP 500")
+        self.assertNotIn(hook_token, err)
+        self.assertNotIn(secret, err)
 
 
 if __name__ == "__main__":
