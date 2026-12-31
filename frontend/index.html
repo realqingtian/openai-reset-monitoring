@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#edf2f7" id="browserTheme">
+<meta name="theme-color" content="#f7f9fc" id="browserTheme">
 <title>Codex 重置监控 · @thsottiaux</title>
 <!-- 黑白图标自带中性底色，兼顾浏览器工具栏与页面主题不一致的情况。新文件名避免沿用蓝底缓存。 -->
 <link rel="icon" href="/assets/openai-favicon.ico?v=4" type="image/x-icon" sizes="16x16 32x32 48x48">
@@ -24,7 +24,7 @@ try {
 var _t = _m === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : _m;
 document.documentElement.dataset.theme = _t;
 document.documentElement.style.colorScheme = _t;
-document.getElementById("browserTheme").content = _t === "dark" ? "#000000" : "#edf2f7";
+document.getElementById("browserTheme").content = _t === "dark" ? "#0b0d12" : "#f7f9fc";
 </script>
 </head>
 <body>

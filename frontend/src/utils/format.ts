@@ -19,7 +19,7 @@ export function safeUrl(u: string | null | undefined): string {
 /* 头像原图 URL → 实际加载地址：配置镜像前缀时整体编码拼接（墙内经镜像代抓），未配置时直连 */
 export function avatarSrc(avatar: string | null | undefined, mirror?: string | null): string {
   const raw = safeUrl(avatar || "");
-  if (!raw) return "";
+  if (!raw || raw === "#") return "";
   const prefix = (mirror || "").trim();
   return prefix ? prefix + encodeURIComponent(raw) : raw;
 }

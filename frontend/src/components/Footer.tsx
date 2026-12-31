@@ -20,7 +20,14 @@ export function Footer({ status }: { status: Status | null }) {
         </section>
         <nav className="foot-links" aria-label={t("footResources")}>
           <h3>{t("footResources")}</h3>
-          {accounts.map(account => <a key={account} href={safeUrl(`https://x.com/${encodeURIComponent(account.replace(/^@/, ""))}`)} target="_blank" rel="noopener noreferrer">{account.replace(/^@/, "") === "thsottiaux" ? t("footTiboSource") : t("footAccountSource", { account: account.replace(/^@/, "") })}</a>)}
+          {accounts.map(account => {
+            const clean = account.replace(/^@/, "");
+            return (
+              <a key={account} href={safeUrl(`https://x.com/${encodeURIComponent(clean)}`)} target="_blank" rel="noopener noreferrer">
+                {clean === "thsottiaux" ? t("footTiboSource") : t("footAccountSource", { account: clean })}
+              </a>
+            );
+          })}
           <a href={safeUrl("https://chatgpt.com/codex/settings/usage")} target="_blank" rel="noopener noreferrer">{t("footUsage")}</a>
           <a href={safeUrl(repository)} target="_blank" rel="noopener noreferrer">{t("footSourceCode")}</a>
           <a href={safeUrl(repository + "/issues")} target="_blank" rel="noopener noreferrer">{t("footFeedback")}</a>
@@ -32,13 +39,28 @@ export function Footer({ status }: { status: Status | null }) {
           <details className="foot-status-guide">
             <summary>{t("footStatusGuide")}</summary>
             <p>{t("footAutoTracking")}</p>
-            <dl>{["scheduled", "unknown", "completed"].map(phase => <div key={phase}><dt>{t("eventPhase_" + phase)}</dt><dd>{t("eventPhaseHint_" + phase)}</dd></div>)}</dl>
+            <dl>
+              {["scheduled", "unknown", "completed"].map(phase => (
+                <div key={phase}>
+                  <dt>{t("eventPhase_" + phase)}</dt>
+                  <dd>{t("eventPhaseHint_" + phase)}</dd>
+                </div>
+              ))}
+            </dl>
           </details>
         </section>
       </div>
       <div className="foot-bottom">
         <span>{t("footMeta", { year: new Date().getFullYear(), name })}</span>
-        <div className="foot-update"><span>{t("footPageRefresh")}</span>{status && <span>{t("footPollInterval", { n: status.poll_interval_minutes })}</span>}</div>
+        <div className="foot-update">
+          <span>{t("footPageRefresh")}</span>
+          {status && (
+            <>
+              <span className="foot-sep" aria-hidden="true">·</span>
+              <span>{t("footPollInterval", { n: status.poll_interval_minutes })}</span>
+            </>
+          )}
+        </div>
       </div>
     </footer>
   );

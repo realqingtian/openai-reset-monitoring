@@ -11,6 +11,20 @@ const BACKEND_ORIGIN = 'http://127.0.0.1:8730'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        // 拆分动画与国际化第三方依赖，控制主入口包体积在 500 kB 以内。
+        manualChunks(id) {
+          const normalized = id.replaceAll('\\', '/')
+          if (!normalized.includes('/node_modules/')) return
+          if (normalized.includes('/node_modules/gsap/')) return 'vendor-gsap'
+          if (normalized.includes('/node_modules/motion') || normalized.includes('/node_modules/framer-motion/')) return 'vendor-motion'
+          if (normalized.includes('/node_modules/i18next') || normalized.includes('/node_modules/react-i18next/')) return 'vendor-i18n'
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/api': BACKEND_ORIGIN,

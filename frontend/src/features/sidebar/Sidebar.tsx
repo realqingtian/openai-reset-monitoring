@@ -1,8 +1,9 @@
-/* 右栏卡片：实时统计（React Bits CountUp 数字动画）、重置节奏、数据源、通知渠道、历史命中、检查日志分页。 */
+/* 右栏与活跃度卡片：MiniRhythm（右栏 16 周紧凑热力图）、RhythmCard（完整 26 周热力图与明细）及兼容统计组件。 */
 
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { AnimatePresence, motion } from "motion/react";
 import { j } from "../../api/client";
 import type { Poll, Stats, Status, Tweet } from "../../api/types";
 import { ago, fmt, hl, localOffsetLabel, safeUrl } from "../../utils/format";
@@ -34,12 +35,38 @@ export function LiveStats({ status }: { status: Status | null }) {
   );
 }
 
-/* GitHub 风格热力图：列=周、行=周一..周日，窗口固定 26 周（命中保留期 180 天）。
+/* GitHub 风格热力图：列=周、行=周一..周日，完整视图固定 26 周（命中保留期 180 天），右栏紧凑视图取近 16 周。
    日期一律按 UTC 日统计，与帖子区 UTC+0 时标口径一致；未来日期留空。
    默认选中 UTC 今天；选择历史日期后保留阅读位置，不随数据刷新跳回。 */
 const HEAT_WEEKS = 26;
+const MINI_HEAT_WEEKS = 16;
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
+
+function getUtcToday(): { todayUtc: number; todayStr: string } {
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return { todayUtc, todayStr: new Date(todayUtc).toISOString().slice(0, 10) };
+}
+
+/* 本周周一（UTC）往前推 weeks - 1 周，得到首列起点；getUTCDay 周日=0，换算为周一=0 */
+function heatWindowStart(todayUtc: number, weeks = HEAT_WEEKS): number {
+  const mondayOffset = (new Date(todayUtc).getUTCDay() + 6) % 7;
+  return todayUtc - (mondayOffset + (weeks - 1) * 7) * 86400000;
+}
+
+function heatLevel(n: number): number {
+  return n === 0 ? 0 : n === 1 ? 1 : n <= 3 ? 2 : n <= 6 ? 3 : 4;
+}
+
+/* 与热力图 26 周 UTC 窗口保持一致，保证右栏与完整视图的命中徽章完全对齐。 */
+function countWindowHits(daily: { day: string; count: number }[], todayUtc: number, todayStr: string): number {
+  const windowStartStr = new Date(heatWindowStart(todayUtc, HEAT_WEEKS)).toISOString().slice(0, 10);
+  return daily.reduce(
+    (sum, item) => (item.day >= windowStartStr && item.day <= todayStr ? sum + item.count : sum),
+    0,
+  );
+}
 
 /* UTC 日（YYYY-MM-DD）→「周四 / Thu」；热力图按 UTC 日统计，星期也按 UTC 口径 */
 function weekdayShort(day: string, lang: Lang): string {
@@ -69,7 +96,25 @@ async function loadDayHits(day: string, signal: AbortSignal): Promise<Tweet[]> {
   return list;
 }
 
-function DayDetail({ day, id }: { day: string; id: string }) {
+function normalizeDay(day: string | null | undefined, fallback: string): string {
+  return day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : fallback;
+}
+
+function DayDetail({
+  day,
+  id,
+  latestHitDay,
+  onJumpLatest,
+  onOpenInCalendar,
+  onOpenInFeed,
+}: {
+  day: string;
+  id: string;
+  latestHitDay?: string | null;
+  onJumpLatest?: (targetDay: string) => void;
+  onOpenInCalendar?: (targetDay: string) => void;
+  onOpenInFeed?: (targetDay: string) => void;
+}) {
   const { t } = useTranslation();
   const lang = useLang();
   const [rows, setRows] = useState<Tweet[] | null>(null);
@@ -84,21 +129,107 @@ function DayDetail({ day, id }: { day: string; id: string }) {
   }, [day, retry]);
   const stamp = `${day} ${weekdayShort(day, lang)}`;
   const head = day === new Date().toISOString().slice(0, 10) ? t("heatTodayDetails", { day: stamp }) : stamp;
+  const canJumpLatest = Boolean(!failed && rows != null && !rows.length && latestHitDay && latestHitDay !== day && onJumpLatest);
+  const hasActions = Boolean(canJumpLatest || onOpenInCalendar || onOpenInFeed);
   return (
     <div className="day-detail" id={id} role="region" aria-label={t("heatDayDetails", { day })} aria-busy={rows == null && !failed}>
       <div className="dd-head">
-        <span>{rows == null ? head : t(rows.length ? "heatTip" : "heatTipZero", { day: head, n: rows.length })}</span>
+        <span className="dd-head-label">
+          {rows == null ? head : t(rows.length ? "heatTip" : "heatTipZero", { day: head, n: rows.length })}
+        </span>
+        {hasActions && (
+          <div className="dd-actions">
+            {canJumpLatest && latestHitDay && onJumpLatest && (
+              <button
+                type="button"
+                className="dd-jump-btn"
+                title={latestHitDay}
+                onClick={() => onJumpLatest(latestHitDay)}
+              >
+                {t("heatJumpLatest")}
+              </button>
+            )}
+            {onOpenInCalendar && (
+              <button
+                type="button"
+                className="dd-jump-btn dd-action-btn"
+                onClick={() => onOpenInCalendar(day)}
+              >
+                {t("jumpToCalendar")}
+              </button>
+            )}
+            {onOpenInFeed && (
+              <button
+                type="button"
+                className="dd-jump-btn dd-action-btn"
+                onClick={() => onOpenInFeed(day)}
+              >
+                {t("jumpToFeed")}
+              </button>
+            )}
+          </div>
+        )}
       </div>
-      {failed ? <div className="dd-empty section-load-error" role="alert"><span>{t("heatLoadFail")}</span><button type="button" onClick={() => { setFailed(false); setRetry((n) => n + 1); }}>{t("postsRetry")}</button></div>
-        : rows == null ? <div className="dd-empty" role="status">{t("heatLoading")}</div>
-        : !rows.length ? <div className="dd-empty">{t("heatNoDetail")}</div>
-        : rows.map((tw) => {
-          const d = new Date(tw.created_at);
-          return <a key={tw.id} className="dd-row" href={safeUrl(tw.url)} target="_blank" rel="noopener">
-            <span className="dd-time">{localOffsetLabel()} {pad2(d.getHours())}:{pad2(d.getMinutes())}</span>
-            <span className="dd-text" dangerouslySetInnerHTML={{ __html: hl(tw.text, tw.matched_terms) }} />
-          </a>;
-        })}
+      <AnimatePresence mode="wait" initial={false}>
+        {failed ? (
+          <motion.div
+            key="dd-failed"
+            className="dd-empty section-load-error"
+            role="alert"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <span>{t("heatLoadFail")}</span>
+            <button type="button" onClick={() => { setFailed(false); setRetry((n) => n + 1); }}>{t("postsRetry")}</button>
+          </motion.div>
+        ) : rows == null ? (
+          <motion.div
+            key="dd-loading"
+            className="dd-skeleton-rows"
+            role="status"
+            aria-label={t("heatLoading")}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <span className="skeleton sk-line" aria-hidden="true" />
+            <span className="skeleton sk-line short" aria-hidden="true" />
+          </motion.div>
+        ) : !rows.length ? (
+          <motion.div
+            key="dd-empty"
+            className="dd-empty"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
+          >
+            {t("heatNoDetail")}
+          </motion.div>
+        ) : (
+          <motion.div
+            key="dd-rows"
+            className="dd-rows-list"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+          >
+            {rows.map((tw) => {
+              const d = new Date(tw.created_at);
+              return (
+                <a key={tw.id} className="dd-row" href={safeUrl(tw.url)} target="_blank" rel="noopener">
+                  <span className="dd-time">{localOffsetLabel()} {pad2(d.getHours())}:{pad2(d.getMinutes())}</span>
+                  <span className="dd-text" dangerouslySetInnerHTML={{ __html: hl(tw.text, tw.matched_terms) }} />
+                </a>
+              );
+            })}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -108,12 +239,14 @@ const RhythmHeatmap = memo(function RhythmHeatmap({ daily, selDay, onSelect, det
   const lang = useLang();
   const [tip, setTip] = useState<{ x: number; y: number; day: string; n: number } | null>(null);
   const counts = new Map(daily.map((d) => [d.day, d.count]));
-  const now = new Date();
-  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const todayStr = new Date(todayUtc).toISOString().slice(0, 10);
-  // 本周周一（UTC）往前推 25 周，得到首列起点；getUTCDay 周日=0，换算为周一=0
-  const mondayOffset = (new Date(todayUtc).getUTCDay() + 6) % 7;
-  const start = todayUtc - (mondayOffset + (HEAT_WEEKS - 1) * 7) * 86400000;
+  const { todayUtc, todayStr } = getUtcToday();
+  const start = heatWindowStart(todayUtc, HEAT_WEEKS);
+  useEffect(() => {
+    if (!tip) return;
+    const hide = () => setTip(null);
+    window.addEventListener("scroll", hide, { passive: true, capture: true });
+    return () => window.removeEventListener("scroll", hide, { capture: true });
+  }, [tip]);
   // 窄屏保留格子大小，首次进入直接呈现最近一周；数据更新不重置用户滚动位置。
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
@@ -150,14 +283,14 @@ const RhythmHeatmap = memo(function RhythmHeatmap({ daily, selDay, onSelect, det
       const position = { gridColumn: c + 2, gridRow: r + 2 };
       if (ts > todayUtc) { cells.push(<span key={day} className="heat-future" style={position} aria-hidden />); continue; }
       const n = counts.get(day) ?? 0;
-      const level = n === 0 ? 0 : n === 1 ? 1 : n <= 3 ? 2 : n <= 6 ? 3 : 4;
+      const level = heatLevel(n);
       const label = t(n ? "heatTip" : "heatTipZero", { day: `${day} ${weekdayShort(day, lang)}`, n });
       const className = ["heat-cell", "hm-" + level, day === todayStr ? "today" : "", n > 0 ? "hit" : "", selDay === day ? "sel" : ""].filter(Boolean).join(" ");
       const showTip = (element: HTMLElement) => {
         const rect = element.getBoundingClientRect();
         setTip({ x: rect.left + rect.width / 2, y: rect.top, day, n });
       };
-      cells.push(n > 0 || day === todayStr ? <button key={day} type="button" className={className} style={position}
+      cells.push(n > 0 || day === todayStr || selDay === day ? <button key={day} type="button" className={className} style={position}
         aria-label={label} aria-current={day === todayStr ? "date" : undefined} aria-pressed={selDay === day} aria-controls={detailId}
         onMouseEnter={(event) => showTip(event.currentTarget)} onFocus={(event) => showTip(event.currentTarget)} onBlur={() => setTip(null)}
         onClick={() => { setTip(null); onSelect(day); }}
@@ -179,11 +312,11 @@ const RhythmHeatmap = memo(function RhythmHeatmap({ daily, selDay, onSelect, det
       <div className="heat-caption">
         <span>{t("heatRange", { start: new Date(start).toISOString().slice(0, 10), end: todayStr })}</span>
         <div className="rhythm-heat-legend">
-        <span>{t("heatLess")}</span>
-        {[0, 1, 2, 3, 4].map((l) => (
-          <span key={l} className={`hm-cell hm-${l}`} />
-        ))}
-        <span>{t("heatMore")}</span>
+          <span>{t("heatLess")}</span>
+          {[0, 1, 2, 3, 4].map((l) => (
+            <span key={l} className={`hm-cell hm-${l}`} />
+          ))}
+          <span>{t("heatMore")}</span>
         </div>
       </div>
       <p className="heat-help">{t("heatDailyHint")}</p>
@@ -207,34 +340,240 @@ const RhythmHeatmap = memo(function RhythmHeatmap({ daily, selDay, onSelect, det
   );
 });
 
-export function RhythmCard({ stats }: { stats: Stats | null }) {
+export interface MiniRhythmProps {
+  stats: Stats | null;
+  loading?: boolean;
+  selectedDate?: string | null;
+  onSelectDate?: (date: string) => void;
+  onOpenFullRhythm: () => void;
+}
+
+export function MiniRhythm({ stats, loading, selectedDate, onSelectDate, onOpenFullRhythm }: MiniRhythmProps) {
   const { t } = useTranslation();
-  const today = new Date().toISOString().slice(0, 10);
-  const [selection, setSelection] = useState<{ day: string; today: string }>(() => ({ day: today, today }));
-  // 默认跟随 UTC 当天；人工选日后，后续刷新不覆盖用户的阅读状态。
-  const selDay = selection.day === selection.today ? today : selection.day;
+  const lang = useLang();
+  const [tip, setTip] = useState<{ x: number; y: number; day: string; n: number } | null>(null);
+  const isLoading = loading ?? !stats;
+  const { todayUtc, todayStr } = getUtcToday();
+  const start = heatWindowStart(todayUtc, MINI_HEAT_WEEKS);
+  const daily = stats?.daily_hits || [];
+  const counts = new Map(daily.map((item) => [item.day, item.count]));
+  const totalHits = !isLoading && stats ? countWindowHits(daily, todayUtc, todayStr) : null;
+
+  useEffect(() => {
+    if (!tip) return;
+    const hide = () => setTip(null);
+    window.addEventListener("scroll", hide, { passive: true, capture: true });
+    return () => window.removeEventListener("scroll", hide, { capture: true });
+  }, [tip]);
+
+  const showTip = (element: HTMLElement, day: string, n: number) => {
+    const rect = element.getBoundingClientRect();
+    setTip({ x: rect.left + rect.width / 2, y: rect.top, day, n });
+  };
+
+  const cells: ReactNode[] = [];
+  for (let c = 0; c < MINI_HEAT_WEEKS; c++) {
+    for (let r = 0; r < 7; r++) {
+      const ts = start + (c * 7 + r) * 86400000;
+      const day = new Date(ts).toISOString().slice(0, 10);
+      const position = { gridColumn: c + 1, gridRow: r + 1 };
+      if (ts > todayUtc) {
+        cells.push(<span key={day} className="mini-heat-future heat-future" style={position} aria-hidden="true" />);
+        continue;
+      }
+      if (isLoading || !stats) {
+        cells.push(
+          <span
+            key={day}
+            className="mini-heat-cell skeleton sk-heat-cell"
+            style={{ ...position, "--stagger": (c + r) % 8 } as CSSProperties}
+            aria-hidden="true"
+          />,
+        );
+        continue;
+      }
+      const n = counts.get(day) ?? 0;
+      const level = heatLevel(n);
+      const isToday = day === todayStr;
+      const isSel = selectedDate === day;
+      const label = t(n ? "heatTip" : "heatTipZero", { day: `${day} ${weekdayShort(day, lang)}`, n });
+      const className = [
+        "mini-heat-cell",
+        "heat-cell",
+        `hm-${level}`,
+        isToday ? "today" : "",
+        n > 0 ? "hit" : "",
+        isSel ? "sel" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      cells.push(
+        <button
+          key={day}
+          type="button"
+          className={className}
+          style={position}
+          tabIndex={n > 0 || isToday || isSel ? 0 : -1}
+          aria-label={label}
+          aria-current={isToday ? "date" : undefined}
+          aria-pressed={isSel}
+          onMouseEnter={(event) => showTip(event.currentTarget, day, n)}
+          onFocus={(event) => showTip(event.currentTarget, day, n)}
+          onBlur={() => setTip(null)}
+          onClick={() => {
+            setTip(null);
+            onSelectDate?.(day);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setTip(null);
+          }}
+        />,
+      );
+    }
+  }
+
+  return (
+    <section className="mini-rhythm-card glass-surface" aria-label={t("heatTitle")}>
+      <div className="mini-rhythm-head">
+        <h2 className="mini-rhythm-title">{t("heatTitle")}</h2>
+        {isLoading ? (
+          <span className="skeleton sk-mini-pill" aria-hidden="true" />
+        ) : (
+          totalHits !== null && (
+            <span className="mini-rhythm-badge mini-rhythm-pill heat-total-pill">{t("heatHitsTotal", { n: totalHits })}</span>
+          )
+        )}
+      </div>
+      <div
+        className={
+          "mini-heat-grid" +
+          (isLoading || !stats ? " mini-rhythm-skeleton is-loading" : " is-loaded content-fade-in")
+        }
+        role="group"
+        aria-label={t("heatTitle")}
+        aria-busy={isLoading}
+        onMouseLeave={() => setTip(null)}
+      >
+        {cells}
+      </div>
+      <div className="mini-rhythm-foot">
+        <button type="button" className="mini-rhythm-link" onClick={onOpenFullRhythm}>
+          <span>{t("viewFullHeatmap")}</span>
+          <span className="mini-rhythm-arrow" aria-hidden="true">→</span>
+        </button>
+      </div>
+      {tip != null &&
+        createPortal(
+          <div
+            className="heat-tip"
+            style={{
+              left: Math.max(8, Math.min(tip.x - 130, window.innerWidth - 268)),
+              top: Math.max(64, tip.y - 38),
+              maxWidth: "min(260px, calc(100vw - 16px))",
+              whiteSpace: "normal",
+            }}
+          >
+            {t(tip.n ? "heatTip" : "heatTipZero", { day: `${tip.day} ${weekdayShort(tip.day, lang)}`, n: tip.n })}
+          </div>,
+          document.body,
+        )}
+    </section>
+  );
+}
+
+export interface RhythmCardProps {
+  stats: Stats | null;
+  selectedDate?: string | null;
+  onSelectDate?: (date: string) => void;
+  onOpenInCalendar?: (date: string) => void;
+  onOpenInFeed?: (date: string) => void;
+}
+
+export function RhythmCard({
+  stats,
+  selectedDate,
+  onSelectDate,
+  onOpenInCalendar,
+  onOpenInFeed,
+}: RhythmCardProps) {
+  const { t } = useTranslation();
+  const { todayUtc, todayStr: today } = getUtcToday();
+  const externalDay = normalizeDay(selectedDate, today);
+  const [selection, setSelection] = useState<{ day: string; today: string }>(() => ({ day: externalDay, today }));
+  const [prevSelectedDate, setPrevSelectedDate] = useState<string | null | undefined>(selectedDate);
+  // 外部日期变化时（如从日历或帖子流切换过来）同步选中日；清空则回落 UTC 当天。
+  if (selectedDate !== prevSelectedDate) {
+    setPrevSelectedDate(selectedDate);
+    setSelection({ day: externalDay, today });
+  }
+  // 默认跟随 UTC 当天；人工选日或外部联动选日后，后续刷新不覆盖用户的阅读状态。
+  const selDay = selection.day === selection.today && !selectedDate ? today : selection.day;
   const heatScrollRef = useRef<HTMLDivElement>(null);
   const detailId = useId();
-  const selectDay = useCallback((day: string) => setSelection({ day, today }), [today]);
+  const selectDay = useCallback(
+    (day: string) => {
+      setSelection({ day, today });
+      onSelectDate?.(day);
+    },
+    [today, onSelectDate],
+  );
   const goToday = () => {
     setSelection({ day: today, today });
+    if (selectedDate && selectedDate !== today) onSelectDate?.(today);
     const scroll = heatScrollRef.current;
     if (scroll) scroll.scrollLeft = scroll.scrollWidth;
   };
   if (!stats) {
     return (
-      <>
-        <h2 className="sub-title">{t("panelHeatTitle")}</h2>
+      <div className="rhythm-card rhythm-card--empty">
+        <div className="rhythm-head">
+          <div className="rhythm-head-title">
+            <h2 className="sub-title">{t("panelHeatTitle")}</h2>
+          </div>
+        </div>
         <div className="hempty">{t("rhythmEmpty")}</div>
-      </>
+      </div>
     );
   }
+  const daily = stats.daily_hits || [];
+  const totalHits = countWindowHits(daily, todayUtc, today);
+  const latestHitDay = daily
+    .filter((item) => item.count > 0 && item.day <= today)
+    .reduce<string | null>((latest, item) => (!latest || item.day > latest ? item.day : latest), null);
   return (
-    <>
-      <div className="rhythm-head"><h2 className="sub-title">{t("panelHeatTitle")}</h2><span>{t("panelHeatRange")}</span><button className="heat-today-action" type="button" aria-label={t("heatBackToToday")} onClick={goToday}>{t("calToday")}</button></div>
-      <RhythmHeatmap daily={stats.daily_hits || []} selDay={selDay} onSelect={selectDay} detailId={detailId} scrollRef={heatScrollRef} />
-      <DayDetail key={selDay} day={selDay} id={detailId} />
-    </>
+    <div className="rhythm-card">
+      <div className="rhythm-head">
+        <div className="rhythm-head-title">
+          <h2 className="sub-title">{t("panelHeatTitle")}</h2>
+          <span className="heat-total-pill">{t("heatHitsTotal", { n: totalHits })}</span>
+        </div>
+        <div className="rhythm-head-meta">
+          <span>{t("panelHeatRange")}</span>
+          <button className="heat-today-action" type="button" aria-label={t("heatBackToToday")} onClick={goToday}>
+            {t("calToday")}
+          </button>
+        </div>
+      </div>
+      <RhythmHeatmap daily={daily} selDay={selDay} onSelect={selectDay} detailId={detailId} scrollRef={heatScrollRef} />
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={selDay}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <DayDetail
+            day={selDay}
+            id={detailId}
+            latestHitDay={latestHitDay}
+            onJumpLatest={selectDay}
+            onOpenInCalendar={onOpenInCalendar}
+            onOpenInFeed={onOpenInFeed}
+          />
+        </motion.div>
+      </AnimatePresence>
+    </div>
   );
 }
 
