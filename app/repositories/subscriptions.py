@@ -11,10 +11,13 @@ from sqlalchemy.engine import CursorResult
 from app.core.timeutil import iso_utc
 from app.db.database import session_factory
 from app.models.subscription import PublicDelivery, PublicSubscription
+from app.repositories import to_dict
+
+MAX_DELIVERY_ATTEMPTS = 5
 
 
 def subscription_dict(row: PublicSubscription) -> dict:
-    return {column.name: getattr(row, column.name) for column in PublicSubscription.__table__.columns}
+    return to_dict(row)
 
 
 async def by_id(identifier: str) -> Optional[dict]:
@@ -66,26 +69,41 @@ async def enqueue(row: dict) -> None:
 
 
 async def claim() -> Optional[dict]:
-    now = iso_utc(datetime.now(timezone.utc))
+    now_dt = datetime.now(timezone.utc)
+    now = iso_utc(now_dt)
     async with session_factory() as session:
         await session.execute(sa_text("BEGIN IMMEDIATE"))
+        # 先把租约到期且已耗尽重试次数的任务收口为 stopped，避免毒丸任务无限重入
+        await session.execute(
+            update(PublicDelivery)
+            .where(
+                PublicDelivery.state.in_(["pending", "retry", "processing"]),
+                PublicDelivery.next_attempt_at <= now,
+                PublicDelivery.attempts >= MAX_DELIVERY_ATTEMPTS,
+            )
+            .values(state="stopped", updated_at=now, error="max_attempts_exceeded")
+        )
         row = (
             await session.execute(
                 select(PublicDelivery)
                 .where(
-                    PublicDelivery.state.in_(["pending", "retry", "processing"]), PublicDelivery.next_attempt_at <= now
+                    PublicDelivery.state.in_(["pending", "retry", "processing"]),
+                    PublicDelivery.next_attempt_at <= now,
+                    PublicDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
                 )
                 .order_by(PublicDelivery.created_at)
                 .limit(1)
             )
         ).scalar_one_or_none()
         if row is None:
+            await session.commit()
             return None
         row.state = "processing"
         row.attempts += 1
-        row.next_attempt_at = iso_utc(datetime.now(timezone.utc) + timedelta(minutes=2))
+        row.updated_at = now
+        row.next_attempt_at = iso_utc(now_dt + timedelta(minutes=2))
         await session.commit()
-        return {column.name: getattr(row, column.name) for column in PublicDelivery.__table__.columns}
+        return to_dict(row)
 
 
 async def finish(identifier: str, success: bool, permanent: bool, error: Optional[str]) -> None:
@@ -93,7 +111,9 @@ async def finish(identifier: str, success: bool, permanent: bool, error: Optiona
         row = await session.get(PublicDelivery, identifier)
         if not row:
             return
-        row.state = "delivered" if success else "stopped" if permanent or row.attempts >= 5 else "retry"
+        row.state = (
+            "delivered" if success else "stopped" if permanent or row.attempts >= MAX_DELIVERY_ATTEMPTS else "retry"
+        )
         row.error = error
         now = datetime.now(timezone.utc)
         row.updated_at = iso_utc(now)

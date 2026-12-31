@@ -1,8 +1,10 @@
 """MCP 2025-11-25 兼容的只读无会话 JSON HTTP 传输，复用公开数据契约。"""
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
@@ -12,7 +14,30 @@ from app.schemas.event import EventKind, EventPhase
 from app.services import events, monitor, reset_forecast
 
 router = APIRouter()
+log = logging.getLogger("mcp")
 VERSION = "2025-11-25"
+
+
+def _normalize_origin(raw: str, *, origin_only: bool = False) -> str:
+    parsed = urlsplit((raw or "").strip().rstrip("/"))
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    if origin_only and (parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = parsed.hostname.lower()
+    host_part = f"[{host}]" if ":" in host else host
+    default_port = 80 if scheme == "http" else 443
+    return f"{scheme}://{host_part}" if port is None or port == default_port else f"{scheme}://{host_part}:{port}"
 
 
 class EventArguments(BaseModel):
@@ -63,8 +88,14 @@ async def endpoint(request: Request):
     ):
         return error(None, -32600, "application/json response required", 406)
     origin = request.headers.get("origin")
-    if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
-        return error(None, -32600, "Origin not allowed", 403)
+    if origin:
+        normalized = _normalize_origin(origin, origin_only=True)
+        allowed = set(request.app.state.cfg.public_origins())
+        base_origin = _normalize_origin(str(request.base_url))
+        if base_origin:
+            allowed.add(base_origin)
+        if not normalized or normalized not in allowed:
+            return error(None, -32600, "Origin not allowed", 403)
     if "application/json" not in request.headers.get("content-type", ""):
         return error(None, -32600, "application/json required", 415)
     if request.headers.get("mcp-protocol-version", VERSION) not in {VERSION, "2025-06-18", "2025-03-26"}:
@@ -120,6 +151,7 @@ async def endpoint(request: Request):
         except ValidationError:
             return error(identifier, -32602, "Invalid tool arguments")
         except Exception:
+            log.exception("MCP 只读工具执行异常: tool=%s", name)
             return JSONResponse(
                 {
                     "jsonrpc": "2.0",

@@ -4,7 +4,7 @@ import hashlib
 import html as htmllib
 import re
 import xml.etree.ElementTree as ET
-from typing import Optional
+from urllib.parse import urlparse
 
 from app.core.config import RsshubConfig
 from app.core.timeutil import parse_dt
@@ -57,7 +57,7 @@ def _safe_parse(content):
     return ET.fromstring(content)
 
 
-async def fetch(client, scfg: RsshubConfig, account, backfill=False, history_count: Optional[int] = None, **_):
+async def fetch(client, scfg: RsshubConfig, account, backfill=False, **_):
     base = (scfg.base_url or "").rstrip("/")
     route = (scfg.route or "twitter/user").strip("/")
     url = f"{base}/{route}/{account}"
@@ -65,9 +65,6 @@ async def fetch(client, scfg: RsshubConfig, account, backfill=False, history_cou
     route_params = []
     if scfg.include_replies:
         route_params.append("includeReplies=true")
-    # 显式历史分析才扩大抓取量；日常轮询不增加上游负担。
-    if history_count is not None and route == "twitter/user":
-        route_params.append(f"count={min(200, max(20, history_count))}")
     if route_params:
         url += "/" + "&".join(route_params)
     # 实例启用了 ACCESS_KEY 鉴权时自动附带 key 参数
@@ -76,20 +73,34 @@ async def fetch(client, scfg: RsshubConfig, account, backfill=False, history_cou
         url,
         params=params,
         timeout=30,
+        follow_redirects=True,
         headers={"User-Agent": "Mozilla/5.0 (compatible; reset-monitor/1.0)"},
     )
-    resp.raise_for_status()
+    # 显式检查状态码，避免 resp.raise_for_status() 把 ?key=<ACCESS_KEY> 写入异常文本
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool) and not (200 <= status < 300):
+        raise RuntimeError(f"RSSHub HTTP {status}")
     root = _safe_parse(resp.content)
     meta = _author_meta(root, account)
     out = []
     for item in root.iter("item"):
         title = item.findtext("title") or ""
         desc = item.findtext("description") or ""
-        link = item.findtext("link") or item.findtext("guid") or ""
+        link = (item.findtext("link") or item.findtext("guid") or "").strip()
         pub = item.findtext("pubDate") or ""
-        m = STATUS_RE.search(link or "")
+        m = STATUS_RE.search(link)
         # 无 status id 时用链接的稳定哈希兜底：内建 hash() 带进程随机化，重启会变
-        tid = m.group(1) if m else "rss-" + hashlib.sha256((link or title).encode("utf-8")).hexdigest()[:16]
+        if m:
+            tid = m.group(1)
+            item_url = f"https://x.com/{account}/status/{tid}"
+        else:
+            tid = "rss-" + hashlib.sha256((link or title).encode("utf-8")).hexdigest()[:16]
+            parsed = urlparse(link)
+            item_url = (
+                link
+                if parsed.scheme in ("http", "https") and parsed.netloc
+                else f"https://x.com/{account}/status/{tid}"
+            )
         text = _strip_html(desc) or _strip_html(title)
         if not text:
             continue
@@ -98,7 +109,7 @@ async def fetch(client, scfg: RsshubConfig, account, backfill=False, history_cou
                 "id": tid,
                 "account": account,
                 "text": text,
-                "url": f"https://x.com/{account}/status/{tid}",
+                "url": item_url,
                 "created_at": parse_dt(pub),
                 "source": "rsshub",
                 # RSS 条目无法判定是否回复，存 NULL，面板不显示回复徽章

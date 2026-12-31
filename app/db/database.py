@@ -114,6 +114,18 @@ async def init_db(cfg: Optional[Settings] = None):
         ]
         if "active_since" not in public_cols:
             await s.execute(text("ALTER TABLE public_subscriptions ADD COLUMN active_since TEXT NOT NULL DEFAULT ''"))
+        # 防御迁移⑦：高频查询表补齐幂等二级索引（不改表名/列名，消除轮询与面板全表扫描）
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS idx_polls_ok_ts ON polls(ok, ts)",
+            "CREATE INDEX IF NOT EXISTS idx_polls_ts ON polls(ts)",
+            "CREATE INDEX IF NOT EXISTS idx_notify_log_tweet_id ON notify_log(tweet_id, id)",
+            "CREATE INDEX IF NOT EXISTS idx_notify_log_tweet_ch ON notify_log(tweet_id, channel)",
+            "CREATE INDEX IF NOT EXISTS idx_notify_log_channel ON notify_log(channel)",
+            "CREATE INDEX IF NOT EXISTS idx_notify_log_ts ON notify_log(ts)",
+            "CREATE INDEX IF NOT EXISTS idx_public_deliveries_state_next ON public_deliveries(state, next_attempt_at)",
+            "CREATE INDEX IF NOT EXISTS idx_tweets_matched_created ON tweets(matched, created_at)",
+        ):
+            await s.execute(text(ddl))
         # 共用业务库的调试实例只执行幂等迁移，不顺带触发历史保留期维护。
         if cfg is not None and not cfg.monitor_cleanup_on_startup:
             await s.commit()
@@ -122,6 +134,23 @@ async def init_db(cfg: Optional[Settings] = None):
         cutoff = hours_ago_iso(24 * 30)
         await s.execute(text("DELETE FROM polls WHERE ts < :cutoff"), {"cutoff": cutoff})
         await s.execute(text("DELETE FROM notify_log WHERE ts < :cutoff"), {"cutoff": cutoff})
+        # 访客投递终态（delivered/stopped）保留 30 天；超时未确认的访客订阅保留 7 天，避免队列与草稿表无限增长
+        await s.execute(
+            text(
+                "DELETE FROM public_deliveries "
+                "WHERE state IN ('delivered', 'stopped') "
+                "AND COALESCE(NULLIF(updated_at, ''), created_at) < :cutoff"
+            ),
+            {"cutoff": cutoff},
+        )
+        await s.execute(
+            text(
+                "DELETE FROM public_subscriptions "
+                "WHERE confirmed = 0 AND active = 0 "
+                "AND COALESCE(NULLIF(updated_at, ''), created_at) < :sub_cutoff"
+            ),
+            {"sub_cutoff": hours_ago_iso(24 * 7)},
+        )
         # 推文保留分级：未命中随窗口滚动清理（与回扫窗口一致），命中延长保留供节奏统计采样；
         # matched 可能为 NULL，须 COALESCE 后比较，否则 NULL 行不会落在任何一条清理规则里
         tweet_days = cfg.tweet_retention_days if cfg else 30

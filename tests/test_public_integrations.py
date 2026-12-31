@@ -106,20 +106,22 @@ class PublicIntegrations(unittest.IsolatedAsyncioTestCase):
 
     async def test_queue_deduplicates_and_failed_delivery_retries_without_replaying_accepted(self):
         token, _ = await self.confirmed()
-        now = iso_utc(datetime.now(timezone.utc) + timedelta(seconds=1))
+        row = await repository.by_id(token.split(".")[0])
+        active_since = datetime.fromisoformat(row["active_since"].replace("Z", "+00:00"))
+        event_at = iso_utc(active_since + timedelta(seconds=10))
         event = ResetEventOut(
             id="announcement",
             account="fixture",
             kind="quota",
             phase="completed",
-            announced_at=now,
-            updated_at=now,
-            completed_at=now,
+            announced_at=event_at,
+            updated_at=event_at,
+            completed_at=event_at,
             evidence=[
                 TweetOut(
                     id="announcement",
                     account="fixture",
-                    created_at=now,
+                    created_at=event_at,
                     text="Reset completed",
                     url="https://example.org/",
                     source="fixture",
@@ -131,7 +133,6 @@ class PublicIntegrations(unittest.IsolatedAsyncioTestCase):
         with patch("app.services.subscriptions.events.all_events", AsyncMock(return_value=[event])):
             await subscriptions.queue_events(self.cfg)
             await subscriptions.queue_events(self.cfg)
-        row = await repository.by_id(token.split(".")[0])
         self.assertEqual(len(await repository.recent(row["id"])), 1)
         self.mail.return_value = (False, "simulated")
         self.assertTrue(await subscriptions.deliver_one(self.cfg))

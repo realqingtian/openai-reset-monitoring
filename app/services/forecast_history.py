@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.core.config import Settings
-from app.core.timeutil import iso_utc
+from app.core.timeutil import iso_utc, parse_time
 from app.integrations.ai import default_model
 from app.repositories import forecast_history as repository
 from app.schemas.forecast import ResetForecastOut
@@ -19,23 +19,30 @@ log = logging.getLogger("forecast_history")
 
 def evaluate(snapshot: dict, actual: list, now: datetime) -> Optional[dict]:
     forecast = ResetForecastOut.model_validate_json(snapshot["payload"])
-    start, end = reset_forecast.parse_time(forecast.window_start), reset_forecast.parse_time(forecast.window_end)
-    created = reset_forecast.parse_time(snapshot["created_at"])
+    start, end = parse_time(forecast.window_start), parse_time(forecast.window_end)
+    created = parse_time(snapshot["created_at"])
     if (
         not snapshot.get("account")
         or not start
         or not end
         or not created
+        or end < start
         or forecast.status not in {"announced", "estimated"}
-        or created >= start
     ):
+        return {"outcome": "ineligible", "evidence_ids": []}
+    # 截止时间类明确公告的 window_start 为发帖时刻，轮询晚几分钟入账仍应在截止前可评估；
+    # 历史节律估算窗口仍要求快照早于窗口开始，避免事后追溯。
+    if forecast.status == "announced":
+        if created >= end:
+            return {"outcome": "ineligible", "evidence_ids": []}
+    elif created >= start:
         return {"outcome": "ineligible", "evidence_ids": []}
     # 留出一天抓取延迟，不因刚到窗口结束、尚未抓到公告而立刻记为失败。
     if now < end + timedelta(days=1):
         return None
     inside = []
     for event in actual:
-        at = reset_forecast.parse_time(event.completed_at)
+        at = parse_time(event.completed_at)
         if (
             event.account == snapshot["account"]
             and event.kind == "quota"
@@ -81,12 +88,15 @@ async def capture(cfg: Settings) -> None:
                 "payload": payload,
             }
         )
+        pending = await repository.pending()
+        if not pending:
+            return
         actual = await events.all_events(cfg)
         health = await monitor.summary(cfg)
-        last_success = reset_forecast.parse_time(health.last_success_at)
-        for record in await repository.pending():
+        last_success = parse_time(health.last_success_at)
+        for record in pending:
             result = evaluate(record, actual, now)
-            end = reset_forecast.parse_time(json.loads(record["payload"]).get("window_end"))
+            end = parse_time(json.loads(record["payload"]).get("window_end"))
             if (
                 result
                 and result["outcome"] != "ineligible"
@@ -113,8 +123,8 @@ async def history(limit: int) -> dict:
         if row["evaluation"]:
             row["evaluation"]["evidence_ids"] = json.loads(row["evaluation"]["evidence_ids"])
     outcomes = await repository.outcomes()
-    eligible = sum(result in {"within_window", "outside_window"} for result in outcomes)
-    success = outcomes.count("within_window")
+    eligible = outcomes.get("within_window", 0) + outcomes.get("outside_window", 0)
+    success = outcomes.get("within_window", 0)
     return {
         "items": rows,
         "evaluated": eligible,

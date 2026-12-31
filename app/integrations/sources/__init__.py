@@ -2,6 +2,7 @@
 
 import time
 
+from app.core.security import safe_error
 from app.repositories import healths as health_repo
 
 from . import demo as demo_mod
@@ -59,7 +60,9 @@ async def fetch_with_failover(state, account, backfill=False):
             return tweets, meta, name, attempts
         except Exception as e:
             latency = int((time.monotonic() - t0) * 1000)
-            err = f"{type(e).__name__}: {e}"[:300]
+            err = safe_error(f"{type(e).__name__}: {e}", cfg)
+            if err and len(err) > 300:
+                err = err[:300]
             attempts.append({"source": name, "state": "error", "error": err, "latency_ms": latency, "count": 0})
             await health_repo.set_health(name, False, err)
     return [], {}, None, attempts

@@ -1,5 +1,7 @@
 """时间解析与 UTC ISO 格式化（固定宽度，可直接字符串比较）。"""
 
+from __future__ import annotations
+
 import re
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -16,6 +18,22 @@ def iso_utc(dt=None):
 
 def hours_ago_iso(hours):
     return iso_utc(datetime.now(timezone.utc) - timedelta(hours=hours))
+
+
+def parse_time(value: str | None) -> datetime | None:
+    """严格解析带时区的 ISO 8601 时间字符串并归一化为 UTC；空值、无时区或非法输入返回 None。"""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
 
 
 def parse_dt(value):

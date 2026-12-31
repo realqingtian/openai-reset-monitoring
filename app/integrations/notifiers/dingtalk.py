@@ -10,15 +10,17 @@ def is_configured(cfg: DingtalkConfig) -> bool:
 
 
 async def send(client, cfg: DingtalkConfig, msg):
-    resp = await client.post(
+    from . import post_json
+
+    data, err = await post_json(
+        client,
         cfg.webhook,
-        timeout=15,
-        json={
+        {
             "msgtype": "text",
             "text": {"content": f"{PREFIX}{msg['title']}\n{msg['body']}"},
         },
     )
-    resp.raise_for_status()
-    data = resp.json()
+    if err is not None or data is None:
+        return False, err
     ok = data.get("errcode") == 0
     return ok, None if ok else str(data)[:200]

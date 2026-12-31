@@ -5,11 +5,21 @@
 翻译语义：与 integrations/translate 的返回结构一致（ok/same/text/provider），供链路无缝回退。
 """
 
+from __future__ import annotations
+
+import asyncio
 import json
 import logging
-from typing import Any, Optional
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
 
 from app.core.config import Settings
+from app.core.security import safe_error
 from app.core.text import normalize_text
 from app.integrations import ai as ai_upstream
 
@@ -20,22 +30,64 @@ _REVIEW_MAX_TOKENS = 300
 _TRANSLATE_MAX_TOKENS = 2000
 # reason 落库与展示的上限，防异常输出撑爆版面
 _REASON_MAX = 200
+# 单轮批次内连续超时/传输故障达到阈值后，本批剩余帖子跳过 AI 直接回退规则（不缓存 miss）
+_DEFAULT_BREAKER_FAILURES = 3
 
 
-def _extract_json(raw: str) -> dict[str, Any]:
-    """从模型回复中提取 JSON 对象：容忍 markdown 代码围栏与前后缀闲话。"""
+@dataclass
+class _AiBatchBreaker:
+    max_failures: int = _DEFAULT_BREAKER_FAILURES
+    consecutive_failures: int = 0
+    tripped: bool = False
+
+
+_BATCH_BREAKER: ContextVar[_AiBatchBreaker | None] = ContextVar("ai_batch_breaker", default=None)
+
+
+@contextmanager
+def ai_batch_breaker(max_failures: int = _DEFAULT_BREAKER_FAILURES) -> Iterator[_AiBatchBreaker]:
+    """为单轮轮询/回扫提供 fail-open 熔断上下文：连续超时/网络故障达阈值后跳过本批剩余 AI 判定。"""
+    breaker = _AiBatchBreaker(max_failures=max(1, int(max_failures)))
+    token = _BATCH_BREAKER.set(breaker)
+    try:
+        yield breaker
+    finally:
+        _BATCH_BREAKER.reset(token)
+
+
+def _is_transport_or_timeout(exc: BaseException) -> bool:
+    """判断异常或其上游原因链是否属于超时/网络传输错误（仅此类错误触发批次熔断）。"""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException, httpx.TransportError, OSError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def extract_json(raw: str) -> dict[str, Any]:
+    """从模型回复中提取首个合法 JSON 对象：用 raw_decode 扫描，容忍代码围栏与前后缀闲话。"""
     text = (raw or "").strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        # 去掉围栏首行的语言标记（如 ```json）
-        text = text.split("\n", 1)[1] if "\n" in text else text
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError(f"no json object in reply: {text[:120]}")
-    data = json.loads(text[start : end + 1])
-    if not isinstance(data, dict):
-        raise ValueError("reply is not a json object")
-    return data
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start < 0:
+            raise ValueError(f"no json object in reply: {text[:120]}")
+        try:
+            data, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(data, dict):
+            return data
+        idx = start + 1
+
+
+# 向后兼容旧内部名，防止既有调用方或测试失效
+_extract_json = extract_json
 
 
 def _classification_system_prompt(reason_lang: str) -> str:
@@ -57,10 +109,13 @@ def _classification_system_prompt(reason_lang: str) -> str:
     )
 
 
-async def classify_text(cfg: Settings, client, text: str, account: str) -> Optional[dict[str, Any]]:
+async def classify_text(cfg: Settings, client, text: str, account: str) -> dict[str, Any] | None:
     """直接判断帖子。返回 {verdict: "hit"|"miss", reason}；AI 未启用、关闭或失败返回 None（规则兜底）。"""
     ai = cfg.ai
     if not ai.enabled or not ai.review:
+        return None
+    breaker = _BATCH_BREAKER.get()
+    if breaker is not None and breaker.tripped:
         return None
     reason_lang = "English" if cfg.notify_lang == "en" else "中文"
     user = json.dumps({"account": account, "text": (text or "").strip()}, ensure_ascii=False)
@@ -68,7 +123,9 @@ async def classify_text(cfg: Settings, client, text: str, account: str) -> Optio
         raw = await ai_upstream.chat(
             ai, client, _classification_system_prompt(reason_lang), user, max_tokens=_REVIEW_MAX_TOKENS
         )
-        data = _extract_json(raw)
+        if breaker is not None:
+            breaker.consecutive_failures = 0
+        data = extract_json(raw)
         # 缺字段、字符串 "false" 等都不是有效结论，必须兜底而不能误判为 miss 阻断通知。
         if not isinstance(data.get("hit"), bool) or not isinstance(data.get("reason"), str):
             raise ValueError("判定响应须含布尔 hit 与字符串 reason")
@@ -76,8 +133,16 @@ async def classify_text(cfg: Settings, client, text: str, account: str) -> Optio
         if not reason:
             raise ValueError("判定响应缺少理由")
     except Exception as e:
+        if breaker is not None and _is_transport_or_timeout(e):
+            breaker.consecutive_failures += 1
+            if breaker.consecutive_failures >= breaker.max_failures and not breaker.tripped:
+                breaker.tripped = True
+                log.warning(
+                    "AI 连续 %d 次超时或网络异常，本批次剩余帖子跳过 AI 直接回退规则",
+                    breaker.consecutive_failures,
+                )
         # fail-open：复核失败按正则命中继续推送，漏报的代价高于误报
-        log.warning("AI 公告判定失败（回退规则）：%s", e)
+        log.warning("AI 公告判定失败（回退规则）：%s", safe_error(str(e), cfg) or type(e).__name__)
         return None
     verdict = "hit" if data.get("hit") is True else "miss"
     return {"verdict": verdict, "reason": reason}
@@ -101,7 +166,7 @@ async def translate_text(cfg: Settings, client, text: str, target: str) -> dict[
             await ai_upstream.chat(ai, client, system, (text or "").strip(), max_tokens=_TRANSLATE_MAX_TOKENS)
         ).strip()
     except Exception as e:
-        log.warning("AI 翻译失败（回退免费通道）：%s", e)
+        log.warning("AI 翻译失败（回退免费通道）：%s", safe_error(str(e), cfg) or type(e).__name__)
         return {"ok": False, "error": "ai_failed"}
     if not translated:
         return {"ok": False, "error": "empty"}

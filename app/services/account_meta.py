@@ -26,8 +26,15 @@ async def upsert_from_source(account: str, meta: dict) -> None:
     if not name and not avatar:
         return
     # 字段级合并：某次响应缺头像/昵称时不冲掉已知的另一半
-    current = await all_meta()
-    old = current.get(account) or {}
+    old: dict = {}
+    raw = await state_repo.get_one(_key(account))
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                old = parsed
+        except ValueError:
+            log.warning("账号元数据 %s 不是合法 JSON，已忽略旧值", _key(account))
     payload = {"name": name or old.get("name") or "", "avatar": avatar or old.get("avatar") or ""}
     await state_repo.set_many({_key(account): json.dumps(payload, ensure_ascii=False)})
 
@@ -35,9 +42,7 @@ async def upsert_from_source(account: str, meta: dict) -> None:
 async def all_meta() -> dict[str, dict]:
     """全部账号元数据 {handle: {"name", "avatar"}}；坏值跳过不抛（缓存损坏不该影响出参）。"""
     metas: dict[str, dict] = {}
-    for key, raw in (await state_repo.get_all()).items():
-        if not key.startswith(_PREFIX):
-            continue
+    for key, raw in (await state_repo.get_by_prefix(_PREFIX)).items():
         try:
             data = json.loads(raw)
         except ValueError:

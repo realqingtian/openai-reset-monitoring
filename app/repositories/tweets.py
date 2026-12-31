@@ -77,6 +77,7 @@ async def tweet_page(
     since: Optional[str] = None,
     matched: bool = False,
     identifiers: Optional[list[str]] = None,
+    account: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """用发布时间与 ID 共同定位下一页，避免同秒发帖或新帖插入导致重复、漏帖。"""
     async with session_factory() as s:
@@ -85,7 +86,11 @@ async def tweet_page(
             stmt = stmt.where(Tweet.created_at >= since)
         if matched:
             stmt = stmt.where(Tweet.matched == 1)
+        if account is not None:
+            stmt = stmt.where(Tweet.account == account)
         if identifiers is not None:
+            if not identifiers:
+                return []
             stmt = stmt.where(Tweet.id.in_(identifiers))
         if before is not None:
             anchor = await s.get(Tweet, before)
@@ -101,24 +106,6 @@ async def tweet_page(
         if limit is not None:
             stmt = stmt.limit(limit)
         rows = (await s.execute(stmt)).scalars().all()
-        return [to_dict(r) for r in rows]
-
-
-async def matched_tweets_between(start: str, end: str, limit: int = 1000) -> list[dict[str, Any]]:
-    """按发布时间窗取命中（created_at 为固定宽度 UTC ISO，字符串比较即时间比较）。"""
-    async with session_factory() as s:
-        rows = (
-            (
-                await s.execute(
-                    select(Tweet)
-                    .where(Tweet.matched == 1, Tweet.created_at >= start, Tweet.created_at < end)
-                    .order_by(Tweet.created_at.desc())
-                    .limit(limit),
-                )
-            )
-            .scalars()
-            .all()
-        )
         return [to_dict(r) for r in rows]
 
 

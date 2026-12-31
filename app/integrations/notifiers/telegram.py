@@ -8,17 +8,19 @@ def is_configured(cfg: TelegramConfig) -> bool:
 
 
 async def send(client, cfg: TelegramConfig, msg):
+    from . import post_json
+
     api = f"https://api.telegram.org/bot{cfg.bot_token}/sendMessage"
-    resp = await client.post(
+    data, err = await post_json(
+        client,
         api,
-        timeout=15,
-        json={
+        {
             "chat_id": str(cfg.chat_id),
             "text": f"{msg['title']}\n\n{msg['body']}",
             "disable_web_page_preview": False,
         },
     )
-    resp.raise_for_status()
-    data = resp.json()
+    if err is not None or data is None:
+        return False, err
     ok = data.get("ok") is True
     return ok, None if ok else str(data.get("description") or data)[:200]

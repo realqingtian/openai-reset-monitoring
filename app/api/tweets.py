@@ -15,7 +15,7 @@ router = APIRouter()
 @router.get("/api/tweets", response_model=UnifiedResponse[list[TweetOut]])
 async def api_tweets(
     request: Request,
-    hours: float = Query(default=None, gt=0, le=720),
+    hours: Optional[float] = Query(default=None, gt=0, le=720),
     limit: Optional[int] = Query(default=None, gt=0, le=100),
     before: Optional[str] = Query(default=None, min_length=1, max_length=128),
     kind: Annotated[Optional[EventKind], Query()] = None,

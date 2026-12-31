@@ -8,16 +8,28 @@ from typing import Any, Optional
 
 from app.core.config import Settings
 from app.core.errors import BizError
-from app.core.text import normalize_text
-from app.core.timeutil import iso_utc
+from app.core.text import QUOTE_AUTHOR_RE, normalize_text, strip_quoted_author
+from app.core.timeutil import iso_utc, parse_time
 from app.repositories import tweets
 from app.schemas.event import EventKind, EventPageOut, EventPhase, ResetEventOut
 from app.schemas.tweet import TweetOut
-from app.services import event_review, reset_forecast, review_state
+from app.services import reset_forecast, review_state
 
-_QUOTE = re.compile(r"(?:Tibo|Thibault Sottiaux):")
 _CARD = re.compile(r"banked reset|reset card|储备重置|重置卡", re.I)
+_CARD_COMPLETED = re.compile(
+    r"\b(?:completed|finished|confirmed|available|propagated|landed|loaded|granted|delivered|rolled\s+out|live|ready)\b"
+    r"|已(?:到账|发放|完成|上线|可用|生效)",
+    re.I,
+)
+_SUBSCRIPTION = re.compile(r"\b(?:subscri\w*|sign[- ]?ups?|signing\s+up)\b|订阅", re.I)
+_QUOTA_RESET = re.compile(
+    r"\b(?:reset(?:ted|ting|s)?|usage\s+limits?|rate\s+limits?|allowance|quota)\b|重置|额度", re.I
+)
 _SCHEDULED = re.compile(r"\b(?:will|tomorrow|tonight|landing|by midnight|by EOD)\b|将于|即将|明天|今晚", re.I)
+
+
+def _is_relevant(row: dict[str, Any]) -> bool:
+    return row.get("ai_verdict") != "miss" and bool(row.get("matched") or row.get("ai_verdict") == "hit")
 
 
 def classify(rows: list[dict[str, Any]], analysis: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -25,16 +37,33 @@ def classify(rows: list[dict[str, Any]], analysis: list[dict[str, Any]]) -> dict
     completed = {event["id"] for event in reset_forecast.fallback_events(rows) if event["phase"] == "completed"}
     output = {}
     for row in rows:
-        body = _QUOTE.split(row.get("text") or "", maxsplit=1)[0]
-        relevant = row.get("ai_verdict") != "miss" and bool(row.get("matched") or row.get("ai_verdict") == "hit")
-        kind = "card" if relevant and _CARD.search(body) else "quota" if relevant else "other"
-        phase = (
-            "completed"
-            if row["id"] in completed
-            else "scheduled"
-            if relevant and (_SCHEDULED.search(body) or reset_forecast.is_reset_day_pledge(body))
-            else "unknown"
-        )
+        body = strip_quoted_author(row.get("text"))
+        relevant = _is_relevant(row)
+        if not relevant:
+            kind = "other"
+        elif _CARD.search(body):
+            kind = "card"
+        elif _SUBSCRIPTION.search(body) and not _QUOTA_RESET.search(body):
+            kind = "other"
+        else:
+            kind = "quota"
+        if kind == "other":
+            phase = "unknown"
+        elif kind == "card":
+            if _CARD_COMPLETED.search(body) and not _SCHEDULED.search(body):
+                phase = "completed"
+            elif _SCHEDULED.search(body) or re.search(r"\bloading\b", body, re.I):
+                phase = "scheduled"
+            else:
+                phase = "unknown"
+        else:
+            phase = (
+                "completed"
+                if row["id"] in completed
+                else "scheduled"
+                if (_SCHEDULED.search(body) or reset_forecast.is_reset_day_pledge(body))
+                else "unknown"
+            )
         metadata = {"id": row["id"], "kind": kind, "phase": phase, "explicit": False, "start": None, "end": None}
         # 有效 AI 分析优先；已判无关的记录不能被旧缓存或兜底重新标为公告。
         if relevant and row["id"] in known:
@@ -52,7 +81,27 @@ def classify(rows: list[dict[str, Any]], analysis: list[dict[str, Any]]) -> dict
     return output
 
 
-async def annotations(rows: list[dict[str, Any]], cfg: Optional[Settings]) -> dict[str, dict[str, Any]]:
+async def annotations(
+    rows: list[dict[str, Any]],
+    cfg: Optional[Settings],
+    *,
+    review_data: Optional[review_state.ReviewState] = None,
+) -> dict[str, dict[str, Any]]:
+    if not rows:
+        return {}
+    # 无任何相关公告时 classify 不会读取 AI 缓存或人工复核，直接短路避免无谓查询。
+    if not any(_is_relevant(row) for row in rows):
+        return {
+            row["id"]: {
+                "id": row["id"],
+                "kind": "other",
+                "phase": "unknown",
+                "explicit": False,
+                "start": None,
+                "end": None,
+            }
+            for row in rows
+        }
     analysis = []
     if cfg and cfg.ai.enabled and cfg.monitor_ai_forecast and not cfg.demo:
         candidates = await reset_forecast.candidates(datetime.now(timezone.utc))
@@ -67,17 +116,18 @@ async def annotations(rows: list[dict[str, Any]], cfg: Optional[Settings]) -> di
                 ]
             except (ValueError, TypeError):
                 analysis = []
-    analysis, _ = await review_state.apply_analysis(rows, analysis)
+    analysis, _ = await review_state.apply_analysis(rows, analysis, review_data=review_data)
     return classify(rows, analysis)
 
 
 def group_events(rows: list[dict[str, Any]], metadata: dict[str, dict[str, Any]]) -> list[ResetEventOut]:
     groups: list[ResetEventOut] = []
+    now = datetime.now(timezone.utc)
     for row in sorted(rows, key=lambda row: (row["created_at"], row["id"])):
         if not row.get("matched") or row.get("ai_verdict") == "miss":
             continue
-        published = reset_forecast.parse_time(row["created_at"])
-        if published is None or published > datetime.now(timezone.utc):
+        published = parse_time(row["created_at"])
+        if published is None or published > now:
             continue
         meta = metadata[row["id"]]
         evidence = TweetOut.model_validate({**row, "kind": meta["kind"], "phase": meta["phase"]})
@@ -85,46 +135,45 @@ def group_events(rows: list[dict[str, Any]], metadata: dict[str, dict[str, Any]]
         compatible = [event for event in groups if event.account == row["account"] and event.kind == meta["kind"]]
         target = None
         # 明确引用先前公告时关联同一事件；发卡不套用额度刷新六小时规则。
-        quotes = _QUOTE.split(row.get("text") or "", maxsplit=1)
+        quotes = QUOTE_AUTHOR_RE.split(row.get("text") or "", maxsplit=1)
         quoted = normalize_text(quotes[1]) if len(quotes) > 1 else ""
-        referenced = [
-            event
-            for event in compatible
-            if len(quoted) >= 12
-            and timedelta(0)
-            <= published - datetime.fromisoformat(event.announced_at.replace("Z", "+00:00"))
-            <= timedelta(days=7)
-            and any(quoted in normalize_text(_QUOTE.split(source.text, maxsplit=1)[0]) for source in event.evidence)
-        ]
+        referenced = []
+        if len(quoted) >= 12:
+            for event in compatible:
+                announced = parse_time(event.announced_at)
+                if (
+                    announced is not None
+                    and timedelta(0) <= published - announced <= timedelta(days=7)
+                    and any(quoted in normalize_text(strip_quoted_author(source.text)) for source in event.evidence)
+                ):
+                    referenced.append(event)
         if len(referenced) == 1:
             target = referenced[0]
         if target is None and meta["phase"] == "completed" and meta["kind"] != "other":
             # 延续既有六小时完成公告去重口径，不跨账号，也不把发卡并入额度刷新。
-            close = [
-                event
-                for event in compatible
-                if meta["kind"] == "quota"
-                and event.completed_at
-                and timedelta(0)
-                <= published - datetime.fromisoformat(event.completed_at.replace("Z", "+00:00"))
-                < timedelta(hours=6)
-            ]
+            close = []
+            if meta["kind"] == "quota":
+                for event in compatible:
+                    completed_dt = parse_time(event.completed_at)
+                    if completed_dt is not None and timedelta(0) <= published - completed_dt < timedelta(hours=6):
+                        close.append(event)
             if close:
                 target = close[-1]
             else:
                 pending = []
-                quotes = _QUOTE.split(row.get("text") or "", maxsplit=1)
-                quoted = normalize_text(quotes[1]) if len(quotes) > 1 else ""
                 for event in compatible:
                     if event.phase != "scheduled":
                         continue
-                    start = reset_forecast.parse_time(event.window_start)
-                    end = reset_forecast.parse_time(event.window_end)
+                    announced = parse_time(event.announced_at)
+                    if announced is None:
+                        continue
+                    start = parse_time(event.window_start)
+                    end = parse_time(event.window_end)
                     in_window = bool(start and end and start <= published <= end + timedelta(hours=6))
                     cites_source = len(quoted) >= 12 and any(
-                        quoted in normalize_text(_QUOTE.split(source.text, maxsplit=1)[0]) for source in event.evidence
+                        quoted in normalize_text(strip_quoted_author(source.text)) for source in event.evidence
                     )
-                    age = published - datetime.fromisoformat(event.announced_at.replace("Z", "+00:00"))
+                    age = published - announced
                     # 无具体时刻的「今天重置」也会有独立完成帖；唯一的近期同类承诺可自动关联。
                     day_pledge = (
                         meta["kind"] == "quota"
@@ -155,15 +204,28 @@ def group_events(rows: list[dict[str, Any]], metadata: dict[str, dict[str, Any]]
         if meta["phase"] == "completed":
             target.phase = "completed"
             target.completed_at = target.completed_at or time
+        elif meta["phase"] == "scheduled":
+            if target.phase == "unknown":
+                target.phase = "scheduled"
+            if meta.get("explicit") and meta.get("start") and meta.get("end") and target.phase != "completed":
+                target.window_start = meta["start"]
+                target.window_end = meta["end"]
     return sorted(groups, key=lambda event: (event.updated_at, event.id), reverse=True)
 
 
-async def all_events(cfg: Optional[Settings], include_withdrawn: bool = False) -> list[ResetEventOut]:
-    rows = await tweets.tweet_page(None, None, matched=True)
-    metadata = await annotations(rows, cfg)
-    _, withdrawn, reviews = await review_state.state()
-    visible = rows if include_withdrawn else [row for row in rows if not withdrawn.get(row["id"])]
-    return event_review.merge_events(group_events(visible, metadata), reviews)
+async def all_events(
+    cfg: Optional[Settings],
+    include_withdrawn: bool = False,
+    *,
+    review_data: Optional[review_state.ReviewState] = None,
+    rows: Optional[list[dict[str, Any]]] = None,
+) -> list[ResetEventOut]:
+    matched_rows = await tweets.tweet_page(None, None, matched=True) if rows is None else rows
+    resolved_review = await review_state.state() if review_data is None else review_data
+    metadata = await annotations(matched_rows, cfg, review_data=resolved_review)
+    _, withdrawn, reviews = resolved_review
+    visible = matched_rows if include_withdrawn else [row for row in matched_rows if not withdrawn.get(row["id"])]
+    return review_state.merge_events(group_events(visible, metadata), reviews)
 
 
 def encode_cursor(event: ResetEventOut) -> str:
@@ -175,7 +237,7 @@ def decode_cursor(value: str) -> tuple[str, str]:
         pair = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
         if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
             raise ValueError
-        if reset_forecast.parse_time(pair[0]) is None or not pair[1] or len(pair[1]) > 200:
+        if parse_time(pair[0]) is None or not pair[1] or len(pair[1]) > 200:
             raise ValueError
         return pair[0], pair[1]
     except (ValueError, TypeError, UnicodeError) as error:

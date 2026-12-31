@@ -8,12 +8,11 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import jwt
-from fastapi import FastAPI
-
 from app.api import auth, polls
 from app.core.config import Settings
 from app.core.errors import register_exception_handlers
 from app.core.security import create_access_token
+from fastapi import FastAPI
 
 
 class AuthContractTests(unittest.IsolatedAsyncioTestCase):

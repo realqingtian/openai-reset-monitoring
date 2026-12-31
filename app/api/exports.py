@@ -26,6 +26,7 @@ async def calendar_file(
         headers={
             "Content-Disposition": 'attachment; filename="reset-announcements.ics"',
             "Cache-Control": "public, max-age=60",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -38,11 +39,16 @@ async def syndication(
     kind: Annotated[Optional[EventKind], Query()] = None,
     lang: Literal["zh", "en"] = "en",
 ):
-    rows = await events.all_events(request.app.state.cfg)
+    cfg = request.app.state.cfg
+    rows = await events.all_events(cfg)
     selected = [event for event in rows if kind is None or event.kind == kind][:limit]
     fmt = "atom" if request.url.path.endswith(".atom") else "rss"
+    # 优先用配置的公开基地址生成 Atom/RSS id 与 link；回退到请求 Host 时改用 private 缓存，防止 Host 头投毒污染公共缓存
+    configured_base = cfg.preferred_public_base_url()
+    base_url = configured_base or str(request.base_url).rstrip("/")
+    cache_control = "public, max-age=60" if configured_base else "private, max-age=60"
     return Response(
-        exports.feed(selected, str(request.base_url).rstrip("/"), fmt, lang),
+        exports.feed(selected, base_url, fmt, lang),
         media_type=f"application/{fmt}+xml",
-        headers={"Cache-Control": "public, max-age=60", "X-Content-Type-Options": "nosniff"},
+        headers={"Cache-Control": cache_control, "X-Content-Type-Options": "nosniff"},
     )

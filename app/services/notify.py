@@ -1,7 +1,10 @@
 """通知用例：调试环境的测试通知 + 已识别公告推送（内容去重 + 附译文）的共享路径。"""
 
+from __future__ import annotations
+
+import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 
@@ -18,11 +21,21 @@ from app.services.translate import translation_for_push
 log = logging.getLogger("notify")
 
 
-async def test_notify(cfg: Settings) -> list[TestNotifyResult]:
+def stored_match(tw: dict[str, Any]) -> dict[str, Any]:
+    """从库中字段还原匹配结果，供补推扫描与启动回扫复用。"""
+    try:
+        terms = json.loads(tw["matched_terms"] or "[]")
+    except ValueError:
+        terms = []
+    return {"rule": tw["rule_name"] or "", "terms": terms if isinstance(terms, list) else []}
+
+
+async def test_notify(cfg: Settings, client: httpx.AsyncClient | None = None) -> list[TestNotifyResult]:
     # 生产环境直接拒绝，防止误触发真实渠道推送
     if not cfg.debug:
         raise BizError(403, "测试通知仅在 MONITOR_ENV=debug 调试环境下可用")
-    return [TestNotifyResult.model_validate(r) for r in await send_test(cfg)]
+    results = await send_test(cfg, client) if client is not None else await send_test(cfg)
+    return [TestNotifyResult.model_validate(r) for r in results]
 
 
 async def push_extra(cfg: Settings, client: httpx.AsyncClient, tw: dict[str, Any]) -> dict[str, Any]:
@@ -49,11 +62,11 @@ async def dispatch_hit_dedup(
 
     AI 主判定已由 classifier 完成并落库；这里复用结论，内容去重后附译文全渠道推送。
     全部成功才标记已推送，部分失败留给每轮轮询开头的补推扫描。
-    返回是否实际发起了推送。
+    返回是否至少有一个渠道成功送达。
     """
     if tw.get("ai_verdict") == "miss" or tw["id"] in await review_state.suppressed_ids():
         return False
-    dup_reason: Optional[str] = None
+    dup_reason: str | None = None
     if await tweet_repo.hash_already_notified(content_hash(tw["text"]), tw["id"]):
         dup_reason = "内容指纹一致"
     else:
@@ -69,4 +82,4 @@ async def dispatch_hit_dedup(
     results = await dispatch_hit(cfg, client, tw, mres, extra=await push_extra(cfg, client, tw))
     if results and all(r["ok"] for r in results):
         await tweet_repo.mark_notified(tw["id"])
-    return True
+    return bool(results and any(r.get("ok") for r in results))

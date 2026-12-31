@@ -63,10 +63,17 @@ async def _via_google(client, text, target):
     return got  # (译文, 源语言)
 
 
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 async def _via_mymemory(client, text, target):
+    target_base = (target or "zh-CN").split("-")[0].lower()
+    # 目标为英文时不能拼 en|en（MyMemory 会直接报错），含中文时走 zh|en，其余走自动识别
+    src = ("zh" if _has_cjk(text) else "autodetect") if target_base == "en" else "en"
     r = await client.get(
         "https://api.mymemory.translated.net/get",
-        params={"q": text, "langpair": f"en|{target}"},
+        params={"q": text, "langpair": f"{src}|{target}"},
         headers=_HEADERS,
         timeout=15,
     )
@@ -78,7 +85,11 @@ async def _via_mymemory(client, text, target):
     translated = (d.get("responseData") or {}).get("translatedText") or ""
     if not translated.strip():
         raise RuntimeError("empty translation")
-    return translated, "en"
+    detected = (d.get("responseData") or {}).get("detectedLanguage")
+    source_lang = (
+        detected.strip() if isinstance(detected, str) and detected.strip() else (None if src == "autodetect" else src)
+    )
+    return translated, source_lang
 
 
 async def translate_text(client, text, target="zh-CN"):

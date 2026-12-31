@@ -11,12 +11,36 @@ import logging
 from functools import cached_property
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 log = logging.getLogger("config")
+
+
+def _parse_public_url(raw: str) -> Optional[tuple[str, str]]:
+    """解析公开基地址，返回 (归一化 origin, 去除尾斜杠的完整 base_url)；非法或非 http(s) 返回 None。"""
+    candidate = (raw or "").strip().rstrip("/")
+    if not candidate:
+        return None
+    parsed = urlsplit(candidate)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname.lower()
+    host_part = f"[{host}]" if ":" in host else host
+    default_port = 80 if scheme == "http" else 443
+    origin = f"{scheme}://{host_part}" if port is None or port == default_port else f"{scheme}://{host_part}:{port}"
+    return origin, candidate
+
 
 # 内置兜底规则：AI 未启用或判定失败时使用（同一条规则内所有正则全部命中才触发）。
 # 如需自定义，设置环境变量 MONITOR_RULES_JSON（结构与此处一致）覆盖。
@@ -204,7 +228,7 @@ class Settings(BaseSettings):
     # 编码拼到该前缀后（如 https://wsrv.nl/?url=）；留空=直连原图
     monitor_avatar_mirror: str = ""
     monitor_host: str = "127.0.0.1"
-    monitor_port: int = 8730
+    monitor_port: int = Field(default=8730, ge=1, le=65535)
     monitor_accounts: str = "thsottiaux"
     # 默认不监控回复：RSSHub 带回复路由被 X 反爬拦成空 feed（AGENTS.md 已知取舍），显式 true 才开启
     monitor_include_replies: bool = False
@@ -290,7 +314,6 @@ class Settings(BaseSettings):
         return v if v in ("zh", "en") else "zh"
 
     @field_validator(
-        "monitor_port",
         "monitor_poll_interval",
         "monitor_lookback_hours",
         "monitor_token_expire_hours",
@@ -353,6 +376,23 @@ class Settings(BaseSettings):
     @property
     def avatar_mirror(self) -> str:
         return self.monitor_avatar_mirror.strip()
+
+    def public_origins(self) -> set[str]:
+        """返回已配置的合法公开来源集合（归一化 scheme://host[:port]），供反代场景 Origin 白名单复用。"""
+        origins: set[str] = set()
+        for raw in (self.monitor_public_base_url, self.monitor_public_url):
+            parsed = _parse_public_url(raw)
+            if parsed is not None:
+                origins.add(parsed[0])
+        return origins
+
+    def preferred_public_base_url(self) -> str:
+        """优先返回合法的公开基地址（monitor_public_base_url 优先于 monitor_public_url），未配置返回空串。"""
+        for raw in (self.monitor_public_base_url, self.monitor_public_url):
+            parsed = _parse_public_url(raw)
+            if parsed is not None:
+                return parsed[1]
+        return ""
 
     @property
     def config_file(self) -> str:

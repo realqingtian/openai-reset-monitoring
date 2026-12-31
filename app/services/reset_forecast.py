@@ -16,11 +16,13 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, StrictBool
 
 from app.core.config import Settings
-from app.core.timeutil import iso_utc
+from app.core.security import safe_error
+from app.core.text import strip_quoted_author
+from app.core.timeutil import iso_utc, parse_time
 from app.integrations import ai as ai_upstream
 from app.repositories import app_state, tweets
 from app.schemas.forecast import ForecastEvidenceOut, ResetForecastOut, ResetPreviewOut
-from app.services.ai import _extract_json
+from app.services.ai import extract_json
 
 log = logging.getLogger("reset_forecast")
 CACHE_KEY = "reset_forecast_v1"
@@ -29,6 +31,18 @@ MAX_POSTS = 80
 MIN_EVENTS = 5
 MERGE_HOURS = 6
 _lock = asyncio.Lock()
+# 兼容不同厂商输出上限（如 glm-4-flash 单次输出上限 4096），避免因超限直接 HTTP 400
+_PROVIDER_MAX_TOKENS: dict[str, int] = {
+    "glm": 4096,
+    "deepseek": 8192,
+    "openai": 8192,
+    "anthropic": 8192,
+}
+_EXPLICIT_TZ_RE = re.compile(
+    r"\b(?:UTC|GMT|PT|PST|PDT|ET|EST|EDT|CT|CST|CDT|MT|MST|MDT|CET|CEST|BST|JST)\b"
+    r"|\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})",
+    re.I,
+)
 # 正则只用于筛选模型输入；不改变公告识别或通知结论。
 _CANDIDATE = re.compile(r"reset|allowance|quota|usage|limit|额度|重置", re.I)
 _COMPLETED = re.compile(
@@ -39,7 +53,7 @@ _RESET_DAY = re.compile(r"\btoday(?:\s+is|['’]s)\s+(?:a\s+)?reset\b|\breset\s+
 
 
 def is_reset_day_pledge(text: str) -> bool:
-    body = re.split(r"(?:Tibo|Thibault Sottiaux):", text, maxsplit=1)[0]
+    body = strip_quoted_author(text)
     return bool(
         _RESET_DAY.search(body)
         and not _COMPLETED.search(body)
@@ -80,24 +94,15 @@ class Analysis(BaseModel):
     events: list[AnalysisEvent] = Field(max_length=MAX_POSTS)
 
 
-def parse_time(value: Any) -> Optional[datetime]:
-    try:
-        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
 async def candidates(now: datetime) -> list[dict[str, Any]]:
     rows = await tweets.tweets_since(iso_utc(now - timedelta(days=WINDOW_DAYS)))
-    rows = [
-        r
-        for r in rows
-        if parse_time(r.get("created_at"))
-        and r.get("ai_verdict") != "miss"
-        and (r.get("matched") or _CANDIDATE.search(r.get("text") or ""))
-    ]
-    return sorted(rows, key=lambda r: (r["created_at"], r["id"]), reverse=True)[:MAX_POSTS]
+    parsed: list[tuple[datetime, str, dict[str, Any]]] = []
+    for r in rows:
+        created = parse_time(r.get("created_at"))
+        if created and r.get("ai_verdict") != "miss" and (r.get("matched") or _CANDIDATE.search(r.get("text") or "")):
+            parsed.append((created, str(r["id"]), r))
+    parsed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in parsed[:MAX_POSTS]]
 
 
 def fingerprint(rows: list[dict[str, Any]], cfg: Optional[Settings]) -> str:
@@ -112,7 +117,7 @@ def fingerprint(rows: list[dict[str, Any]], cfg: Optional[Settings]) -> str:
 
 
 def validate_analysis(raw: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    parsed = Analysis.model_validate(_extract_json(raw))
+    parsed = Analysis.model_validate(extract_json(raw))
     by_id = {r["id"]: r for r in rows}
     seen: set[str] = set()
     result = []
@@ -127,10 +132,8 @@ def validate_analysis(raw: str, rows: list[dict[str, Any]]) -> list[dict[str, An
                 raise ValueError("时间窗口必须来自明确预告")
             if event.start.tzinfo is None or event.end.tzinfo is None or published is None:
                 raise ValueError("时间或时区缺失")
-            body = re.split(r"(?:Tibo|Thibault Sottiaux):", row.get("text") or "", maxsplit=1)[0]
-            if not re.search(
-                r"\b(?:UTC|GMT|PST|PDT|EST|EDT|CET|CEST|JST)\b|\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})", body, re.I
-            ):
+            body = strip_quoted_author(row.get("text") or "")
+            if not _EXPLICIT_TZ_RE.search(body):
                 raise ValueError("预告正文未提供可确定的时区")
             if not published <= event.start <= event.end <= published + timedelta(days=7):
                 raise ValueError("预告时间超出合理范围")
@@ -188,10 +191,16 @@ async def refresh(cfg: Settings, client) -> None:
             try:
                 # 预测不能拖垮通知链路；真实推送已完成后再分析，失败一小时后重试。
                 ai = cfg.ai.model_copy(update={"timeout": min(cfg.ai.timeout, 45)})
-                raw = await ai_upstream.chat(ai, client, system, user, max_tokens=6000)
+                max_tokens = min(6000, _PROVIDER_MAX_TOKENS.get(ai.provider, 4096))
+                raw = await ai_upstream.chat(ai, client, system, user, max_tokens=max_tokens)
                 value["events"] = validate_analysis(raw, rows)
             except Exception as e:
-                log.warning("AI 重置时间分析失败，使用保守统计：%s", type(e).__name__)
+                detail = safe_error(str(e), cfg) or ""
+                log.warning(
+                    "AI 重置时间分析失败，使用保守统计：%s%s",
+                    type(e).__name__,
+                    f": {detail}" if detail else "",
+                )
             await app_state.set_many({CACHE_KEY: json.dumps(value, ensure_ascii=False)})
     except Exception:
         log.exception("预测缓存更新失败，不影响通知")
@@ -199,7 +208,8 @@ async def refresh(cfg: Settings, client) -> None:
 
 async def read_cache() -> dict[str, Any]:
     try:
-        value = json.loads((await app_state.get_all()).get(CACHE_KEY, "{}"))
+        raw = await app_state.get_one(CACHE_KEY)
+        value = json.loads(raw or "{}")
         return value if isinstance(value, dict) else {}
     except (TypeError, ValueError):
         return {}
@@ -211,7 +221,7 @@ def fallback_events(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not row.get("matched"):
             continue
         # 去掉拼接引文，避免旧的「已重置」污染当前仅讨论/预告的新帖。
-        text = re.split(r"(?:Tibo|Thibault Sottiaux):", row.get("text") or "", maxsplit=1)[0]
+        text = strip_quoted_author(row.get("text") or "")
         if re.search(r"banked reset|reset card|subscription|subscribe", text, re.I):
             continue
         phase = "completed" if _COMPLETED.search(text) else "scheduled" if is_reset_day_pledge(text) else None
@@ -260,7 +270,7 @@ def calculate(
     last = groups[-1][0] if groups else None
     out.last_reset_at = iso_utc(last) if last else None
     # 最新完成公告会撤销更早的预告；发卡和订阅调整不预测为额度重置。
-    scheduled = []
+    scheduled: list[tuple[datetime, str, dict[str, Any]]] = []
     for event in events:
         row = by_id.get(event["id"])
         published = parse_time(row["created_at"]) if row else None
@@ -271,9 +281,9 @@ def calculate(
             and event["kind"] == "quota"
             and event["phase"] == "scheduled"
         ):
-            scheduled.append(event)
+            scheduled.append((published, str(event["id"]), event))
     if scheduled:
-        event = max(scheduled, key=lambda e: by_id[e["id"]]["created_at"])
+        _, _, event = max(scheduled, key=lambda item: (item[0], item[1]))
         source = by_id[event["id"]]
         out.pending_preview = ResetPreviewOut(
             id=event["id"],

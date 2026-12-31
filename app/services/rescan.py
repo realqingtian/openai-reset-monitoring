@@ -6,15 +6,17 @@
 渠道尝试记录的推文仍归每轮轮询开头的补推扫描管，避免重复发送。
 """
 
-import json
+from __future__ import annotations
+
+import asyncio
 import logging
-from typing import Any
 
 from app.core.timeutil import hours_ago_iso
 from app.repositories import notify_retry
 from app.repositories import tweets as tweet_repo
+from app.services import ai as ai_service
 from app.services.classifier import classify_tweet
-from app.services.notify import dispatch_hit_dedup
+from app.services.notify import dispatch_hit_dedup, stored_match
 
 log = logging.getLogger("rescan")
 
@@ -23,14 +25,8 @@ PUSH_WINDOW_HOURS = 24
 # 重扫范围与日志保留期一致（30 天）
 SCAN_WINDOW_HOURS = 24 * 30
 
-
-def _stored_match(tw: dict[str, Any]) -> dict[str, Any]:
-    """从库中字段还原匹配结果（与补推扫描的构造方式同构）。"""
-    try:
-        terms = json.loads(tw["matched_terms"] or "[]")
-    except ValueError:
-        terms = []
-    return {"rule": tw["rule_name"] or "", "terms": terms if isinstance(terms, list) else []}
+# 向后兼容旧内部名
+_stored_match = stored_match
 
 
 async def rescan_once(application) -> None:
@@ -45,16 +41,29 @@ async def rescan_once(application) -> None:
             rows = await tweet_repo.tweets_since(hours_ago_iso(SCAN_WINDOW_HOURS))
             rescanned = patched = 0
             ai_active = cfg.ai.enabled and cfg.ai.review
-            for tw in rows:
-                if tw["notified"] == 1:
-                    continue
-                if tw["matched"] == 1 and not ai_active and tw.get("ai_verdict") not in ("hit", "miss"):
-                    continue
-                rescanned += 1
-                was_matched = tw["matched"] == 1
-                mres = await classify_tweet(cfg, application.state.client, tw, rules)
-                if mres["matched"] and not was_matched:
-                    patched += 1
+            with ai_service.ai_batch_breaker():
+                for tw in rows:
+                    if tw["notified"] == 1:
+                        continue
+                    verdict = tw.get("ai_verdict")
+                    # 已落库的稳定 AI 结论无需重复写入或计入重扫数量（保留 matched=1 + miss 撤销与 matched=0 + hit 补齐）
+                    if verdict == "miss" and tw["matched"] == 0:
+                        continue
+                    if verdict == "hit" and tw["matched"] == 1:
+                        continue
+                    if tw["matched"] == 1 and not ai_active and verdict not in ("hit", "miss"):
+                        continue
+                    rescanned += 1
+                    was_matched = tw["matched"] == 1
+                    try:
+                        mres = await classify_tweet(cfg, application.state.client, tw, rules)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception("回扫判定异常：id=%s", tw.get("id"))
+                        continue
+                    if mres["matched"] and not was_matched:
+                        patched += 1
 
             # 2) 补推：24 小时内命中但从未推送过的（重取一次以反映步骤 1 的新标记），
             #    按时间升序推送；已有渠道尝试记录的交给既有补推扫描，避免重复发送
@@ -64,8 +73,15 @@ async def rescan_once(application) -> None:
             for tw in sorted(fresh, key=lambda r: r["created_at"] or ""):
                 if tw["matched"] != 1 or tw["notified"] != 0 or tw["id"] in attempted:
                     continue
-                if await dispatch_hit_dedup(cfg, application.state.client, tw, _stored_match(tw)):
-                    pushed += 1
+                try:
+                    if await dispatch_hit_dedup(cfg, application.state.client, tw, stored_match(tw)):
+                        pushed += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("回扫补推异常：id=%s", tw.get("id"))
             log.info("回扫完成：检查 %d 条，补命中 %d 条，补推 %d 条", rescanned, patched, pushed)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             log.exception(f"回扫任务异常: {e}")

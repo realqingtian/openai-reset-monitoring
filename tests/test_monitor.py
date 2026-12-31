@@ -9,8 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from fastapi import FastAPI
-
 from app.api import monitor as monitor_api
 from app.core.config import Settings
 from app.core.errors import register_exception_handlers
@@ -19,12 +17,13 @@ from app.db import database
 from app.repositories import monitor as monitor_repo
 from app.repositories import notifies, polls, tweets
 from app.services import monitor
+from fastapi import FastAPI
 
 
 class HealthTests(unittest.TestCase):
     def test_freshness_is_not_a_claim_that_no_reset_occurred(self):
         now = datetime.now(timezone.utc)
-        healthy = dict(enabled=True, configured=True, known=True, healthy=True)
+        healthy = {"enabled": True, "configured": True, "known": True, "healthy": True}
         failed = dict(healthy, healthy=False)
         self.assertEqual(monitor.health_state([], None, 600, now), "unconfigured")
         self.assertEqual(monitor.health_state([], None, 600, now, True), "demo")

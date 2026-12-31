@@ -11,9 +11,11 @@ _VERSION = "2023-06-01"
 async def chat(
     client, base_url: str, api_key: str, model: str, system: str, user: str, timeout: int, max_tokens: int
 ) -> str:
-    """调用 {base_url}/v1/messages，返回 text 块拼接；非 200 或空回复抛异常由上层统一降级。"""
+    """调用 {base_url}/v1/messages（兼容中转地址已自带 /v1），返回 text 块拼接；非 200 或空回复抛异常由上层统一降级。"""
+    base = base_url.rstrip("/")
+    endpoint = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
     resp = await client.post(
-        f"{base_url}/v1/messages",
+        endpoint,
         headers={"x-api-key": api_key, "anthropic-version": _VERSION},
         json={
             "model": model,

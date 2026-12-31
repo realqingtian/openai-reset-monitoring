@@ -1,5 +1,6 @@
 """DEMO=1 时的模拟数据源：生成含一条命中公告的样例推文，用于无凭证演示与自检。"""
 
+import copy
 from typing import Optional
 
 from app.core.config import RsshubConfig
@@ -115,5 +116,5 @@ async def fetch(client, scfg: Optional[RsshubConfig], account, backfill=False, *
     global _cache
     if _cache is None:
         _cache = _sample_tweets(account)
-    # 演示昵称刻意不给头像 URL：一并演示字母降级头像的形态
-    return list(_cache), {"name": "Thibault Sottiaux"}
+    # 演示昵称刻意不给头像 URL：一并演示字母降级头像的形态；深拷贝防下游就地改写污染缓存
+    return copy.deepcopy(_cache), {"name": "Thibault Sottiaux"}

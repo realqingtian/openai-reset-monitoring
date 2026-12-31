@@ -1,54 +1,22 @@
 """管理员纠错的验证与事件合并；审计理由仅管理员可读。"""
 
+from __future__ import annotations
+
 from datetime import datetime, timezone
-from typing import Optional
 
 from app.core.config import Settings
 from app.core.errors import BizError
 from app.core.timeutil import iso_utc
 from app.repositories import event_reviews, tweets
-from app.schemas.event import ResetEventOut
-from app.services import review_state
+from app.services import events, review_state
 
-
-def merge_events(groups: list[ResetEventOut], reviews: list[dict]) -> list[ResetEventOut]:
-    active: dict[str, Optional[dict]] = {}
-    for review in reviews:
-        if review["action"] in {"merge", "unmerge"}:
-            active[review["event_id"]] = review if review["action"] == "merge" else None
-    for active_review in active.values():
-        if not active_review:
-            continue
-        source_ids = set(active_review["payload"]["source_ids"])
-        target_id = active_review["payload"]["target_id"]
-        source = next((event for event in groups if source_ids.intersection(s.id for s in event.evidence)), None)
-        target = next(
-            (event for event in groups if target_id == event.id or any(s.id == target_id for s in event.evidence)), None
-        )
-        if (
-            not source
-            or not target
-            or source is target
-            or source.account != target.account
-            or source.kind != target.kind
-        ):
-            continue
-        target.evidence = sorted(
-            {s.id: s for s in [*target.evidence, *source.evidence]}.values(), key=lambda s: (s.created_at, s.id)
-        )
-        target.announced_at = min(target.announced_at, source.announced_at)
-        target.updated_at = max(target.updated_at, source.updated_at)
-        if source.completed_at:
-            target.completed_at = min(source.completed_at, target.completed_at or source.completed_at)
-            target.phase = "completed"
-        groups.remove(source)
-    return sorted(groups, key=lambda event: (event.updated_at, event.id), reverse=True)
+# 保持向后兼容导出；实际合并逻辑位于 review_state，避免 events <-> event_review 循环导入。
+merge_events = review_state.merge_events
 
 
 async def submit(cfg: Settings, body, actor: str) -> dict:
-    from app.services import events
-
-    groups = await events.all_events(cfg, include_withdrawn=True)
+    review_data = await review_state.state()
+    groups = await events.all_events(cfg, include_withdrawn=True, review_data=review_data)
     source = next(
         (
             event
@@ -59,8 +27,8 @@ async def submit(cfg: Settings, body, actor: str) -> dict:
     )
     if source is None:
         raise BizError(404, "事件不存在")
-    source_ids = [row.id for row in source.evidence]
-    payload = {
+    source_ids = [row.id for row in sorted(source.evidence, key=lambda row: (row.created_at, row.id))]
+    payload: dict = {
         "source_ids": source_ids,
         "before": source.model_dump(mode="json"),
         "kind": body.kind,
@@ -74,6 +42,17 @@ async def submit(cfg: Settings, body, actor: str) -> dict:
         if not target or target is source or target.account != source.account or target.kind != source.kind:
             raise BizError(400, "仅可合并同账号、同类型的两个独立事件")
         payload["target_id"] = target.id
+    if body.action == "unmerge":
+        current_merges = review_state.active_merges(review_data[2])
+        matched_merges = [
+            m for m in current_merges if body.event_id == m["event_id"] or body.event_id in m["payload"]["source_ids"]
+        ]
+        if not matched_merges:
+            target_candidates = {body.event_id, source.id, *source_ids}
+            matched_merges = [m for m in current_merges if m["payload"]["target_id"] in target_candidates]
+        if not matched_merges:
+            raise BizError(400, "该事件没有生效中的人工合并记录")
+        payload["unmerged_event_ids"] = [m["event_id"] for m in matched_merges]
     identifier = await event_reviews.append(
         {
             "created_at": iso_utc(datetime.now(timezone.utc)),

@@ -9,16 +9,16 @@ import json
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 from urllib.parse import urlparse
 
 from app.core.config import Settings
 from app.core.errors import BizError
-from app.core.timeutil import iso_utc
+from app.core.timeutil import iso_utc, parse_time
 from app.integrations import public_notifications
 from app.repositories import subscriptions as repository
 from app.services import events
 from app.services.exports import title
-from app.services.reset_forecast import parse_time
 
 log = logging.getLogger("public_subscriptions")
 _lock = asyncio.Lock()
@@ -275,51 +275,89 @@ async def queue_events(cfg: Settings) -> None:
         log.warning("访客通知入队失败：%s", type(error).__name__)
 
 
-async def deliver_one(cfg: Settings) -> bool:
+async def deliver_one(
+    cfg: Settings,
+    suppressed: Optional[set[str]] = None,
+    *,
+    _suppressed_cache: Optional[list[set[str]]] = None,
+) -> bool:
     job = await repository.claim()
     if job is None:
         return False
-    row = await repository.by_id(job["subscription_id"])
-    if not row or not row["active"] or not row["confirmed"] or not readiness(cfg).get(row["channel"]):
-        await repository.finish(job["id"], False, True, "inactive_or_unavailable")
-        return True
-    if datetime.now(timezone.utc) - (parse_time(job["created_at"]) or datetime.now(timezone.utc)) > timedelta(days=1):
-        await repository.finish(job["id"], False, True, "expired")
-        return True
-    payload = json.loads(job["payload"])
-    preferences = json.loads(row["preferences"])
-    from app.services import review_state
+    try:
+        row = await repository.by_id(job["subscription_id"])
+        if not row or not row["active"] or not row["confirmed"] or not readiness(cfg).get(row["channel"]):
+            await repository.finish(job["id"], False, True, "inactive_or_unavailable")
+            return True
+        if datetime.now(timezone.utc) - (parse_time(job["created_at"]) or datetime.now(timezone.utc)) > timedelta(
+            days=1
+        ):
+            await repository.finish(job["id"], False, True, "expired")
+            return True
+        payload = json.loads(job["payload"])
+        preferences = json.loads(row["preferences"])
+        if suppressed is None:
+            if _suppressed_cache is not None:
+                if not _suppressed_cache:
+                    from app.services import review_state
 
-    suppressed = await review_state.suppressed_ids()
-    if (
-        payload.get("kind") not in preferences["kinds"]
-        or payload.get("phase") not in preferences["phases"]
-        or (payload.get("source_ids") and all(identifier in suppressed for identifier in payload["source_ids"]))
-    ):
-        await repository.finish(job["id"], False, True, "preference_or_review_changed")
-        return True
-    if row["channel"] == "email":
-        manage_url = cfg.monitor_public_base_url.rstrip("/") + "/#subscription=" + management_token(cfg, row)
-        body = payload["body"] + "\n\n" + payload["url"] + "\n\nManage preferences / 退订与偏好:\n" + manage_url
-        success, error = await public_notifications.send_email(cfg, row["destination"], payload["title"], body)
-        permanent = False
-    else:
-        success, permanent, error = await public_notifications.send_push(cfg, json.loads(row["destination"]), payload)
-        if permanent:
-            await repository.change(
-                row["id"], {"active": False, "generation": row["generation"] + 1}, row["generation"]
+                    _suppressed_cache.append(await review_state.suppressed_ids())
+                suppressed = _suppressed_cache[0]
+            else:
+                from app.services import review_state
+
+                suppressed = await review_state.suppressed_ids()
+        if (
+            payload.get("kind") not in preferences["kinds"]
+            or payload.get("phase") not in preferences["phases"]
+            or (payload.get("source_ids") and all(identifier in suppressed for identifier in payload["source_ids"]))
+        ):
+            await repository.finish(job["id"], False, True, "preference_or_review_changed")
+            return True
+        if row["channel"] == "email":
+            manage_url = cfg.monitor_public_base_url.rstrip("/") + "/#subscription=" + management_token(cfg, row)
+            body = payload["body"] + "\n\n" + payload["url"] + "\n\nManage preferences / 退订与偏好:\n" + manage_url
+            success, error = await public_notifications.send_email(cfg, row["destination"], payload["title"], body)
+            permanent = False
+        else:
+            success, permanent, error = await public_notifications.send_push(
+                cfg, json.loads(row["destination"]), payload
             )
-    await repository.finish(job["id"], success, permanent, error)
+            if permanent:
+                await repository.change(
+                    row["id"], {"active": False, "generation": row["generation"] + 1}, row["generation"]
+                )
+        await repository.finish(job["id"], success, permanent, error)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        # 避免未捕获异常把任务长期留在 processing 状态；数据格式错误直接终止重试。
+        log.warning("访客单条投递异常：%s", type(error).__name__)
+        permanent = isinstance(error, (ValueError, KeyError, TypeError))
+        try:
+            await repository.finish(job["id"], False, permanent, type(error).__name__)
+        except Exception:
+            log.exception("访客投递状态回写失败")
     return True
 
 
 async def delivery_loop(cfg: Settings) -> None:
     while True:
+        drained = True
         try:
             if readiness(cfg)["enabled"]:
+                cache: list[set[str]] = []
+                drained = False
                 for _ in range(10):
-                    if not await deliver_one(cfg):
+                    if not await deliver_one(cfg, _suppressed_cache=cache):
+                        drained = True
                         break
+        except asyncio.CancelledError:
+            raise
         except Exception as error:
             log.warning("访客投递失败：%s", type(error).__name__)
-        await asyncio.sleep(15)
+            drained = True
+        if drained:
+            await asyncio.sleep(15)
+        else:
+            await asyncio.sleep(0)

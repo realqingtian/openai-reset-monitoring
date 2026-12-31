@@ -7,14 +7,14 @@ docker healthcheck 依赖原样 {"ok": true}。
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 import httpx
 import uvicorn
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import api_router
@@ -45,19 +45,28 @@ async def lifespan(application: FastAPI):
     await database.init_db(CFG)
     application.state.cfg = CFG
     application.state.rules = matcher.compile_rules(CFG.matcher.rules)
-    application.state.client = httpx.AsyncClient(follow_redirects=True)
+    # 默认禁用自动重定向以防 SSRF / 凭证透传；确需跟随的源（如 RSSHub）按请求显式开启
+    application.state.client = httpx.AsyncClient(follow_redirects=False)
     application.state.poll_lock = asyncio.Lock()
     # 启动回扫先于轮询创建任务：经 poll_lock 串行，用当前规则补齐历史命中后再开轮
     rescan_task = asyncio.create_task(rescan.rescan_once(application))
     task = asyncio.create_task(poller.poll_loop(application))
     visitor_task = asyncio.create_task(subscriptions.delivery_loop(CFG))
-    yield
-    for t in (rescan_task, task, visitor_task):
-        t.cancel()
-    for t in (rescan_task, task, visitor_task):
-        with suppress(asyncio.CancelledError):
-            await t
-    await application.state.client.aclose()
+    try:
+        yield
+    finally:
+        for t in (rescan_task, task, visitor_task):
+            t.cancel()
+        try:
+            results = await asyncio.gather(rescan_task, task, visitor_task, return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    raise res
+        finally:
+            try:
+                await application.state.client.aclose()
+            finally:
+                await database.get_engine().dispose()
 
 
 # API 自动文档仅在开发/调试环境（MONITOR_ENV=debug）开放；生产环境不注册这些路由
@@ -95,8 +104,11 @@ async def index():
 
 @app.get("/service-worker.js")
 async def service_worker():
+    sw_path = DIST_DIR / "service-worker.js"
+    if not sw_path.is_file():
+        return PlainTextResponse("service-worker.js not found", status_code=404, headers={"Cache-Control": "no-cache"})
     return FileResponse(
-        DIST_DIR / "service-worker.js",
+        sw_path,
         media_type="application/javascript",
         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
     )

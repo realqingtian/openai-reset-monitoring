@@ -9,8 +9,10 @@ from typing import Optional
 
 from app.core.config import Settings
 from app.core.timeutil import iso_utc
+from app.repositories import tweets as tweet_repo
 from app.schemas import CalendarEventOut, CalendarOut, CalendarPredictionOut
 from app.services import events as event_service
+from app.services import review_state
 from app.services import stats as stats_service
 
 # 窗口缓冲：本地时区（如 UTC+8）的月份边界与 UTC 最多差 1 天，取 2 天冗余，
@@ -25,8 +27,15 @@ async def assemble_calendar(year: int, month: int, cfg: Optional[Settings] = Non
     start = datetime(year, month, 1, tzinfo=timezone.utc) - BUFFER
     nxt_year, nxt_month = (year + 1, 1) if month == 12 else (year, month + 1)
     end = datetime(nxt_year, nxt_month, 1, tzinfo=timezone.utc) + BUFFER
-    stats = await stats_service.assemble_stats(cfg)
-    independent = await event_service.all_events(cfg)
+    review_data = await review_state.state()
+    matched_rows = await tweet_repo.tweet_page(None, None, matched=True)
+    independent = await event_service.all_events(cfg, review_data=review_data, rows=matched_rows)
+    stats = await stats_service.assemble_stats(
+        cfg,
+        precomputed_events=independent,
+        review_data=review_data,
+        matched_rows=matched_rows,
+    )
     events = []
     for event in independent:
         published = event.completed_at or event.announced_at

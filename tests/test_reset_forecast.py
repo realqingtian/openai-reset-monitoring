@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 from app.core.config import AiConfig, Settings
 from app.core.timeutil import iso_utc
 from app.db import database
-from app.repositories import tweets, app_state
-from app.services import reset_forecast as forecast, stats, calendar
+from app.repositories import app_state, tweets
+from app.services import calendar, stats
+from app.services import reset_forecast as forecast
 
 NOW = datetime(2026, 10, 11, 12, tzinfo=timezone.utc)
 
@@ -168,18 +169,27 @@ class ForecastStorageTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         with patch.dict(os.environ, {}, clear=True):
             self.cfg = Settings(_env_file=None)
-        for name, value in [('DB_PATH', Path(self.temp.name) / 'tests.db'), ('_engine', None), ('_session_factory', None)]:
-            p=patch.object(database,name,value);p.start();self.addCleanup(p.stop)
+        for name, value in (
+            ("DB_PATH", Path(self.temp.name) / "tests.db"),
+            ("_engine", None),
+            ("_session_factory", None),
+        ):
+            p = patch.object(database, name, value)
+            p.start()
+            self.addCleanup(p.stop)
         await database.init_db(self.cfg)
-        self.enabled = patch.object(AiConfig,'enabled',new_callable=PropertyMock,return_value=True)
-        self.enabled.start();self.addCleanup(self.enabled.stop)
-        self.chat_patch = patch.object(forecast.ai_upstream,'chat',new_callable=AsyncMock)
-        self.chat = self.chat_patch.start();self.addCleanup(self.chat_patch.stop)
-        self.rows=[row(n, datetime.now(timezone.utc) - timedelta(hours=n * 24)) for n in range(5)]
+        self.enabled = patch.object(AiConfig, "enabled", new_callable=PropertyMock, return_value=True)
+        self.enabled.start()
+        self.addCleanup(self.enabled.stop)
+        self.chat_patch = patch.object(forecast.ai_upstream, "chat", new_callable=AsyncMock)
+        self.chat = self.chat_patch.start()
+        self.addCleanup(self.chat_patch.stop)
+        self.anchor = datetime.now(timezone.utc)
+        self.rows = [row(n, self.anchor - timedelta(hours=n * 24)) for n in range(5)]
         for r in self.rows:
             await tweets.upsert_tweet(r)
             await tweets.mark_hit(r['id'], 'fixture', [])
-        self.chat.return_value=json.dumps({'events':[event(n) for n in range(5)]})
+        self.chat.return_value = json.dumps({'events': [event(n) for n in range(5)]})
 
     async def asyncTearDown(self):
         await database.get_engine().dispose()
@@ -187,10 +197,12 @@ class ForecastStorageTests(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_is_persisted_and_public_reads_do_not_call_ai(self):
         await forecast.refresh(self.cfg, None)
         await forecast.refresh(self.cfg, None)
-        data=await stats.assemble_stats(self.cfg)
-        cal=await calendar.assemble_calendar(2026,10,self.cfg)
-        self.assertEqual(data.forecast.status,'estimated')
-        self.assertEqual(data.forecast.window_end,cal.forecast.window_end)
+        data = await stats.assemble_stats(self.cfg)
+        cal = await calendar.assemble_calendar(self.anchor.year, self.anchor.month, self.cfg)
+        self.assertEqual(data.forecast.status, 'estimated')
+        self.assertEqual(data.forecast.window_end, cal.forecast.window_end)
+        self.assertTrue(cal.events)
+        self.assertIn('0', [e.id for e in cal.events])
         self.assertTrue(all(e.phase == 'completed' for e in cal.events))
         self.chat.assert_awaited_once()
         self.assertIn(forecast.CACHE_KEY, await app_state.get_all())

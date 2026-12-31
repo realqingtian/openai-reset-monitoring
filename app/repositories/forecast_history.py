@@ -2,11 +2,12 @@
 
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 
 from app.db.database import session_factory
 from app.models.forecast_history import ForecastEvaluation, ForecastSnapshot
+from app.repositories import to_dict
 
 
 async def append_snapshot(row: dict) -> None:
@@ -28,10 +29,7 @@ async def pending() -> list[dict]:
             .outerjoin(ForecastEvaluation, ForecastEvaluation.snapshot_id == ForecastSnapshot.id)
             .where(ForecastEvaluation.snapshot_id.is_(None))
         )
-        return [
-            {column.name: getattr(row, column.name) for column in ForecastSnapshot.__table__.columns}
-            for row in rows.scalars()
-        ]
+        return [to_dict(row) for row in rows.scalars()]
 
 
 async def recent(limit: int, before: Optional[str] = None) -> list[dict]:
@@ -64,6 +62,10 @@ async def recent(limit: int, before: Optional[str] = None) -> list[dict]:
         ]
 
 
-async def outcomes() -> list[str]:
+async def outcomes() -> dict[str, int]:
+    """按评估结果在数据库侧聚合计数，避免全表扫描拉入内存。"""
     async with session_factory() as session:
-        return list((await session.execute(select(ForecastEvaluation.outcome))).scalars())
+        rows = (
+            await session.execute(select(ForecastEvaluation.outcome, func.count()).group_by(ForecastEvaluation.outcome))
+        ).all()
+        return {str(outcome): int(count) for outcome, count in rows if outcome is not None}

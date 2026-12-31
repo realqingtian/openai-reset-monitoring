@@ -17,8 +17,9 @@ from app.repositories import to_dict
 async def attempted_tweet_ids() -> set[str]:
     """历史上发起过推送尝试的推文 ID 集合（含失败）。"""
     async with session_factory() as s:
-        rows = (await s.execute(select(NotifyLog.tweet_id).distinct())).all()
-        return {r[0] for r in rows}
+        stmt = select(NotifyLog.tweet_id).where(NotifyLog.tweet_id.is_not(None)).distinct()
+        rows = (await s.execute(stmt)).all()
+        return {r[0] for r in rows if r[0] is not None}
 
 
 async def latest_channel_results(tweet_id: str) -> dict[str, bool]:
@@ -37,7 +38,13 @@ async def retry_candidates(window_start: str, attempted: set[str]) -> list[dict[
 
     无渠道尝试记录的不纳入（命中时未配置渠道的推文维持"不补推"的既定取舍）。
     """
+    if not attempted:
+        return []
     async with session_factory() as s:
-        stmt = select(Tweet).filter_by(matched=1, notified=0).order_by(Tweet.created_at.desc())
+        stmt = (
+            select(Tweet)
+            .where(Tweet.matched == 1, Tweet.notified == 0, Tweet.created_at >= window_start)
+            .order_by(Tweet.created_at.desc())
+        )
         rows = (await s.execute(stmt)).scalars().all()
-    return [to_dict(r) for r in rows if r.created_at is not None and r.created_at >= window_start and r.id in attempted]
+    return [to_dict(r) for r in rows if r.id in attempted]

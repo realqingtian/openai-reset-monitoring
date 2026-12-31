@@ -29,17 +29,19 @@ async def fetch(client, scfg: TwitterapiIoConfig, account, backfill=False, **_):
             params["cursor"] = cursor
         try:
             resp = await client.get(API_URL, params=params, headers=headers, timeout=30)
-            resp.raise_for_status()
+            code = getattr(resp, "status_code", None)
+            if isinstance(code, int) and not isinstance(code, bool) and not (200 <= code < 300):
+                raise RuntimeError(f"twitterapi.io HTTP {code}")
             data = resp.json()
+            status = data.get("status")
+            if status not in (None, "success"):
+                raise RuntimeError(f"twitterapi.io 返回异常状态: {status}")
         except Exception:
-            # 首页失败视为源不可用；翻页失败（常见于连续翻页触发 429 限流）
+            # 首页失败视为源不可用；翻页失败（常见于连续翻页触发 429 限流或状态异常）
             # 保留已获取的推文并停止翻页，不浪费成功的请求
             if out:
                 break
             raise
-        status = data.get("status")
-        if status not in (None, "success"):
-            raise RuntimeError(f"twitterapi.io 返回异常状态: {status}")
         for t in data.get("tweets") or []:
             tid = str(t.get("id") or "").strip()
             text = (t.get("text") or "").strip()

@@ -15,9 +15,27 @@ from app.models import AppState
 
 
 async def get_all() -> dict[str, str]:
-    """全量键值对（表行数个位数，不值得按 key 查询）。"""
+    """全量键值对（小体量配置读取用；高频局部读取请改用 get_one / get_by_prefix）。"""
     async with session_factory() as s:
         rows = (await s.execute(select(AppState))).scalars().all()
+        return {r.key: r.value or "" for r in rows}
+
+
+async def get_one(key: str) -> Optional[str]:
+    """按键精确读取单条状态，不存在返回 None（避免把大 JSON 缓存一并拖出）。"""
+    async with session_factory() as s:
+        row = await s.get(AppState, key)
+        if row is None:
+            return None
+        return row.value or ""
+
+
+async def get_by_prefix(prefix: str) -> dict[str, str]:
+    """按前缀读取子集（autoescape 转义下划线等通配符，避免误匹配）。"""
+    async with session_factory() as s:
+        rows = (
+            (await s.execute(select(AppState).where(AppState.key.startswith(prefix, autoescape=True)))).scalars().all()
+        )
         return {r.key: r.value or "" for r in rows}
 
 

@@ -18,21 +18,34 @@ def _clip_bytes(text: str, limit: int) -> str:
     return raw[:limit].decode("utf-8", errors="ignore").rstrip()
 
 
-async def send(client, cfg: WecomConfig, msg):
-    content = _clip_bytes(f"{msg['title']}\n{msg['body']}", MAX_BYTES)
+def _build_content(msg) -> str:
+    full = f"{msg['title']}\n{msg['body']}"
+    content = _clip_bytes(full, MAX_BYTES)
     url = (msg.get("url") or "").strip()
-    # 富文本模板下链接行在尾部最容易被截掉：补一行直达链接，保住最关键的动作入口
+    # 富文本模板下链接行在尾部最容易被截掉：先预留直达链接后缀字节预算再截正文，保证链接完整保底
     if url and url not in content:
-        content = _clip_bytes(f"{content} …\n{url}", MAX_BYTES)
-    resp = await client.post(
+        suffix = f" …\n{url}"
+        suffix_bytes = len(suffix.encode("utf-8"))
+        if suffix_bytes >= MAX_BYTES:
+            return _clip_bytes(url, MAX_BYTES)
+        prefix = _clip_bytes(full, MAX_BYTES - suffix_bytes)
+        content = f"{prefix}{suffix}" if prefix else url
+    return content
+
+
+async def send(client, cfg: WecomConfig, msg):
+    from . import post_json
+
+    content = _build_content(msg)
+    data, err = await post_json(
+        client,
         cfg.webhook,
-        timeout=15,
-        json={
+        {
             "msgtype": "text",
             "text": {"content": content},
         },
     )
-    resp.raise_for_status()
-    data = resp.json()
+    if err is not None or data is None:
+        return False, err
     ok = data.get("errcode") == 0
     return ok, None if ok else str(data)[:200]

@@ -1,10 +1,13 @@
 """帖子按需翻译用例：语言白名单 → 译文缓存 → AI 优先翻译（失败回退免费通道）。"""
 
+from __future__ import annotations
+
+import asyncio
 import logging
-from typing import Optional
 
 from app.core.config import Settings
 from app.core.errors import BizError
+from app.core.security import safe_error
 from app.core.text import looks_like_lang
 from app.integrations import translate as translate_upstream
 from app.integrations.ai import is_ai_provider
@@ -17,6 +20,9 @@ log = logging.getLogger("translate")
 
 # 目标语言白名单：zh→zh-CN，en→en，其余拒绝
 LANG_MAP = {"zh": "zh-CN", "en": "en"}
+# 推送附带译文的硬超时上限：绝不让慢翻译阻塞紧急重置告警（AI 单次再压低以便给免费兜底留余量）
+PUSH_TRANSLATE_TIMEOUT_SECONDS = 12.0
+PUSH_AI_TIMEOUT_SECONDS = 8
 
 
 async def translate_tweet(cfg: Settings, client, tweet_id: str, to: str) -> TranslateOut:
@@ -48,16 +54,22 @@ async def translate_tweet(cfg: Settings, client, tweet_id: str, to: str) -> Tran
     )
 
 
-async def translation_for_push(cfg: Settings, client, tweet_id: str, text: str) -> Optional[str]:
-    """推送附带的译文：原文已是推送语言则免翻；任何失败降级为 None（推送省略译文块）。
+async def translation_for_push(cfg: Settings, client, tweet_id: str, text: str) -> str | None:
+    """推送附带的译文：原文已是推送语言则免翻；任何失败或超时降级为 None（推送省略译文块）。
 
     与面板翻译共用 (tweet_id, lang) 缓存，推送取过的译文面板直接复用。
     """
     target = cfg.notify_lang
     if (text or "").strip() and not looks_like_lang(text, target):
+        push_cfg = cfg.model_copy(update={"monitor_ai_timeout": min(cfg.monitor_ai_timeout, PUSH_AI_TIMEOUT_SECONDS)})
         try:
-            out = await translate_tweet(cfg, client, tweet_id, target)
+            out = await asyncio.wait_for(
+                translate_tweet(push_cfg, client, tweet_id, target),
+                timeout=PUSH_TRANSLATE_TIMEOUT_SECONDS,
+            )
             return out.text or None
+        except asyncio.TimeoutError:
+            log.warning("推送译文获取超时（>%.0fs），省略译文块直接推送", PUSH_TRANSLATE_TIMEOUT_SECONDS)
         except Exception as e:
-            log.warning("推送译文获取失败（推送省略译文块）：%s", e)
+            log.warning("推送译文获取失败（推送省略译文块）：%s", safe_error(str(e), cfg) or type(e).__name__)
     return None

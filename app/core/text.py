@@ -1,7 +1,17 @@
-"""文本归一化、相似度判定与内容指纹。"""
+"""文本归一化、引文剥离、相似度判定与内容指纹。"""
+
+from __future__ import annotations
 
 import hashlib
 import re
+
+# 帖子末尾附带的引用作者标记（用于把新帖正文与历史引文切开，避免旧公告误触发完成/预告判定）
+QUOTE_AUTHOR_RE = re.compile(r"(?:Tibo|Thibault Sottiaux):")
+
+
+def strip_quoted_author(text: str | None) -> str:
+    """剥离引用作者标记后的历史引文，只保留当前帖正文。"""
+    return QUOTE_AUTHOR_RE.split(text or "", maxsplit=1)[0]
 
 
 def normalize_text(text):

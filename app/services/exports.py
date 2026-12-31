@@ -8,8 +8,8 @@ from typing import Optional
 from urllib.parse import urlparse
 from xml.etree.ElementTree import Element, SubElement, tostring
 
+from app.core.timeutil import parse_time
 from app.schemas.event import ResetEventOut
-from app.services.reset_forecast import parse_time
 
 _XML_INVALID = re.compile(r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
 

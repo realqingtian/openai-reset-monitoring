@@ -1,11 +1,14 @@
 """健康状态按最近成功抓取判定，避免把页面可访问或最近失败时间误当数据新鲜。"""
 
-import re
+from __future__ import annotations
+
+from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import Optional
 
 from app.core.config import Settings
-from app.core.timeutil import hours_ago_iso, iso_utc
+from app.core.security import collect_secrets
+from app.core.security import safe_error as redact_error
+from app.core.timeutil import hours_ago_iso, iso_utc, parse_time
 from app.integrations.notifiers import notifier_states
 from app.integrations.sources import source_states
 from app.repositories import healths, polls
@@ -13,11 +16,10 @@ from app.repositories import monitor as monitor_repo
 from app.schemas.monitor import ChannelDeliveryOut, DeliveryOut, MonitorAdminOut, MonitorHealthOut
 from app.schemas.poll import PollOut
 from app.schemas.status import SourceState
-from app.services.reset_forecast import parse_time
 
 
 def health_state(
-    sources: list[dict], last_success: Optional[str], stale_after: int, now: datetime, demo: bool = False
+    sources: list[dict], last_success: str | None, stale_after: int, now: datetime, demo: bool = False
 ) -> str:
     if demo:
         return "demo"
@@ -56,38 +58,33 @@ async def summary(cfg: Settings) -> MonitorHealthOut:
     )
 
 
-def safe_error(value: Optional[str], cfg: Settings) -> Optional[str]:
+def safe_error(
+    value: str | None,
+    cfg: Settings | None = None,
+    *,
+    secrets: Sequence[str] | None = None,
+) -> str | None:
     if not value:
         return value
     # 外部错误可能带鉴权 URL 或上游回显；即使管理员视图也不返回这些凭证。
-    secrets = [
-        v
-        for k, v in cfg.model_dump().items()
-        if isinstance(v, str)
-        and any(part in k for part in ("key", "token", "password", "secret", "webhook", "bark_url"))
-        and v
-    ]
-    for secret in sorted(secrets, key=len, reverse=True):
-        value = value.replace(secret, "[redacted]")
-    value = re.sub(r"https?://[^\s<>]+", "[upstream URL]", value)
-    value = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", value)
-    return value[:500]
+    return redact_error(value, cfg, secrets=secrets)
 
 
 async def admin_details(cfg: Settings, limit: int = 200) -> MonitorAdminOut:
     from app.services import review_state
 
+    secrets = collect_secrets(cfg)
     source_rows = source_states(cfg, await healths.get_healths())
     for source in source_rows:
-        source["last_error"] = safe_error(source.get("last_error"), cfg)
+        source["last_error"] = safe_error(source.get("last_error"), secrets=secrets)
     poll_rows = await polls.recent_polls(limit)
     for row in poll_rows:
-        row["error"] = safe_error(row.get("error"), cfg)
+        row["error"] = safe_error(row.get("error"), secrets=secrets)
     delivery = await monitor_repo.delivery_state(
         hours_ago_iso(cfg.lookback_hours), limit, list(await review_state.suppressed_ids())
     )
     for row in delivery["recent"]:
-        row["error"] = safe_error(row.get("error"), cfg)
+        row["error"] = safe_error(row.get("error"), secrets=secrets)
     channels = []
     for channel in notifier_states(cfg):
         latest = delivery["channels"].get(channel["name"], {})

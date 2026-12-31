@@ -1,10 +1,13 @@
 """通知渠道：飞书 / 钉钉 / 企业微信 / Bark / Telegram。命中公告时全渠道并发推送，按推文 ID 与内容指纹双重去重。"""
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
 import httpx
 
+from app.core.security import safe_error
 from app.repositories import notifies as notify_repo
 
 from . import bark, dingtalk, feishu, telegram, wecom
@@ -76,6 +79,8 @@ NOTIFY_TEXTS = {
         "src_down_for": "本次故障持续约",
         "src_recovered": "已恢复正常轮询，命中推送不受影响。",
         "src_panel": "面板",
+        "open_tweet_btn": "查看原帖",
+        "open_panel_btn": "查看面板",
     },
     "en": {
         "hit_title": "🚨 Codex Reset Monitor Hit",
@@ -106,6 +111,8 @@ NOTIFY_TEXTS = {
         "src_down_for": "Downtime lasted about",
         "src_recovered": "Polling is healthy again; hit pushes are unaffected.",
         "src_panel": "Panel",
+        "open_tweet_btn": "View Original Post",
+        "open_panel_btn": "Open Panel",
     },
 }
 
@@ -136,26 +143,69 @@ def _hit_message(tweet, mres, texts, extra=None):
     author = (extra.get("author_name") or "").strip()
     if author:
         who += f"{texts['open_paren']}{author}{texts['close_paren']}"
+    raw_text = str(tweet.get("text") or "")
     lines = [
         f"{texts['account']}{c}{who}",
         f"{texts['pub_time']}{c}{cst_s}{texts['cst_suffix']}{texts['time_join']}{utc_s}{texts['utc_suffix']}",
         "",
         f"{texts['content']}{c}",
-        _clip(tweet["text"], 400, texts["truncated"]),
+        _clip(raw_text, 400, texts["truncated"]),
     ]
     translation = (extra.get("translation") or "").strip()
     if translation:
         lines += ["", f"{texts['translation']}{c}", _clip(translation, 400, texts["truncated"])]
     terms = [str(t) for t in (mres.get("terms") or []) if str(t).strip()]
-    rule_line = f"{texts['rule']}{c}{mres.get('rule') or ''}"
+    rule_detail = str(mres.get("rule") or "")
     if terms:
-        rule_line += f"{texts['open_paren']}{texts['terms_join'].join(terms)}{texts['close_paren']}"
+        rule_detail += f"{texts['open_paren']}{texts['terms_join'].join(terms)}{texts['close_paren']}"
+    rule_line = f"{texts['rule']}{c}{rule_detail}"
     lines += ["", rule_line]
+    ai_reason = str(extra.get("ai_reason") or "").strip() if extra.get("ai_verdict") == "hit" else ""
     # AI 有效结论为 hit 时展示依据；规则兜底也可推送，但不能冒充 AI 确认。
-    if extra.get("ai_verdict") == "hit" and (extra.get("ai_reason") or "").strip():
-        lines.append(f"{texts['ai_review']}{c}{str(extra['ai_reason']).strip()}")
+    if ai_reason:
+        lines.append(f"{texts['ai_review']}{c}{ai_reason}")
     lines += ["", f"{texts['link']}{c}", tweet["url"]]
-    return {"title": texts["hit_title"], "body": "\n".join(lines), "url": tweet["url"]}
+
+    # 飞书交互式卡片保留完整正文与译文附加块（超长自动拆两张卡）；其余渠道仍消费 title/body/url，保持完全兼容。
+    card_lines = [
+        f"**{texts['account']}**{c}{who}",
+        f"**{texts['pub_time']}**{c}{cst_s}{texts['cst_suffix']}{texts['time_join']}{utc_s}{texts['utc_suffix']}",
+        "",
+        f"**{texts['content']}**{c}",
+        raw_text,
+        "",
+        f"**{texts['rule']}**{c}{rule_detail}",
+    ]
+    if ai_reason:
+        card_lines.append(f"**{texts['ai_review']}**{c}{ai_reason}")
+    card_extra = f"**{texts['translation']}**{c}\n{translation}" if translation else ""
+
+    return {
+        "title": texts["hit_title"],
+        "body": "\n".join(lines),
+        "url": tweet["url"],
+        "kind": "hit",
+        "card_body": "\n".join(card_lines),
+        "extra": card_extra,
+        "button_text": texts["open_tweet_btn"],
+    }
+
+
+async def post_json(
+    client, url: str, payload: dict[str, Any], *, timeout: int = 15
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """统一发送 JSON POST 并检查 HTTP 状态，避免 resp.raise_for_status() 把完整凭证 URL 写入异常。"""
+    resp = await client.post(url, timeout=timeout, json=payload)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool) and not (200 <= status < 300):
+        return None, f"HTTP {status}"
+    try:
+        data = resp.json()
+    except ValueError:
+        return None, f"HTTP {status}: invalid json" if isinstance(status, int) else "invalid json"
+    if not isinstance(data, dict):
+        return None, "invalid json payload"
+    return data, None
 
 
 async def _dispatch(cfg, client, msg, tweet_id, only_channels=None):
@@ -164,17 +214,40 @@ async def _dispatch(cfg, client, msg, tweet_id, only_channels=None):
     if getattr(cfg, "demo", False):
         log.info("DEMO 模式：跳过真实渠道推送（%s）", msg["title"])
         return []
-    results = []
     channels = only_channels or ("feishu", "dingtalk", "wecom", "bark", "telegram")
+    targets = []
     for name in channels:
-        ncfg = getattr(cfg.notifiers, name)
+        ncfg = getattr(cfg.notifiers, name, None)
         mod = MODULES.get(name)
-        if mod is None or not ncfg.enabled or not mod.is_configured(ncfg):
+        if mod is None or ncfg is None or not ncfg.enabled or not mod.is_configured(ncfg):
             continue
+        targets.append((name, mod, ncfg))
+    if not targets:
+        return []
+
+    async def _send_one(name, mod, ncfg):
         try:
             ok, err = await mod.send(client, ncfg, msg)
         except Exception as e:
-            ok, err = False, f"{type(e).__name__}: {e}"[:200]
+            ok, err = False, f"{type(e).__name__}: {e}"
+        if err:
+            err = safe_error(str(err), cfg)
+            if err and len(err) > 200:
+                err = err[:200]
+        return name, bool(ok), err
+
+    settled = await asyncio.gather(*(_send_one(n, m, c) for n, m, c in targets), return_exceptions=True)
+    results = []
+    for (name, _, _), outcome in zip(targets, settled):
+        if isinstance(outcome, BaseException):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            ok = False
+            err = safe_error(f"{type(outcome).__name__}: {outcome}", cfg)
+            if err and len(err) > 200:
+                err = err[:200]
+        else:
+            _, ok, err = outcome
         results.append({"channel": name, "ok": bool(ok), "error": err})
         await notify_repo.log_notify(tweet_id, name, ok, err)
         if not ok:
@@ -217,7 +290,13 @@ def _alert_message(kind, detail, texts):
         lines.append(texts["src_recovered"])
     if detail.get("panel_url"):
         lines.append(f"\n{texts['src_panel']}{c}{detail['panel_url']}")
-    return {"title": title, "body": "\n".join(lines), "url": detail.get("panel_url") or ""}
+    return {
+        "title": title,
+        "body": "\n".join(lines),
+        "url": detail.get("panel_url") or "",
+        "kind": kind,
+        "button_text": texts["open_panel_btn"],
+    }
 
 
 async def send_alert(cfg, client, kind: str, detail: dict):
@@ -231,8 +310,16 @@ async def send_alert(cfg, client, kind: str, detail: dict):
     return await _dispatch(cfg, client, msg, f"source-alert-{kind}")
 
 
-async def send_test(cfg):
+async def send_test(cfg, client: Optional[httpx.AsyncClient] = None):
     texts = _texts(cfg)
-    msg = {"title": texts["test_title"], "body": texts["test_body"], "url": "https://x.com/thsottiaux"}
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    msg = {
+        "title": texts["test_title"],
+        "body": texts["test_body"],
+        "url": "https://x.com/thsottiaux",
+        "kind": "test",
+        "button_text": texts["open_tweet_btn"],
+    }
+    if client is not None:
         return await _dispatch(cfg, client, msg, "test")
+    async with httpx.AsyncClient(follow_redirects=False) as owned:
+        return await _dispatch(cfg, owned, msg, "test")
